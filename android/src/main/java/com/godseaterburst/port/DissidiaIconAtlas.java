@@ -14,8 +14,8 @@ import android.graphics.Typeface;
 import java.io.InputStream;
 
 /**
- * Zero-allocation O(1) bitmap atlas and crystal-frosted button renderer for custom
- * Dissidia: Final Fantasy Action-RPG touch control icons under assets/dissidia_icons/.
+ * Zero-allocation O(1) bitmap atlas and Genshin-style minimalist monochrome white frosted-glass
+ * button renderer for Dissidia: Final Fantasy touch icons under assets/dissidia_icons/.
  */
 public final class DissidiaIconAtlas {
     private static final String ASSET_DIR = "dissidia_icons/";
@@ -39,14 +39,13 @@ public final class DissidiaIconAtlas {
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF dst = new RectF();
 
-    private final ColorFilter pressedCrystalFilter = new LightingColorFilter(0xFFD8F3FF, 0x00183654);
-    private final ColorFilter pressedGoldFilter    = new LightingColorFilter(0xFFFFF4C2, 0x00322400);
+    private final ColorFilter pressedWhiteFilter = new LightingColorFilter(0xFFFFFFFF, 0x00262626);
 
     public DissidiaIconAtlas() {
         strokePaint.setStyle(Paint.Style.STROKE);
         strokePaint.setStrokeCap(Paint.Cap.ROUND);
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
     }
 
     public void ensureLoaded(Context ctx) {
@@ -82,49 +81,40 @@ public final class DissidiaIconAtlas {
                            boolean pressed, boolean selectedForEdit, float opacity) {
         int slot = iconType - 100;
         if (slot < 1 || slot >= icons.length) return;
-        boolean isSpecial = (iconType == D_EX || iconType == D_SUMMON);
-        boolean isPrimary = (iconType == D_BRAVE || iconType == D_HP);
 
-        // Soft sapphire/gold crystal halo when pressed
-        int accentRgb = isSpecial ? 0xFBBF24 : (isPrimary ? 0x60A5FA : 0x93C5FD);
+        // Clean Genshin-style soft white press ripple
         if (pressed) {
-            fillPaint.setColor(LiquidGlassTheme.withAlpha(accentRgb, Math.round(0x40 * opacity)));
-            c.drawCircle(cx, cy, r * 1.15f, fillPaint);
+            fillPaint.setColor(LiquidGlassTheme.withAlpha(0xFFFFFF, Math.round(0x22 * opacity)));
+            c.drawCircle(cx, cy, r * 1.10f, fillPaint);
         }
 
-        // Translucent frosted midnight-crystal body
-        int bodyRgb = pressed ? accentRgb : (isSpecial ? 0x161224 : 0x0A101C);
-        int bodyAlpha = Math.round((pressed ? 0x48 : 0x3C) * opacity);
-        fillPaint.setColor(LiquidGlassTheme.withAlpha(bodyRgb, bodyAlpha));
+        // Ultra-clean frosted dark translucent body (zero colored tint)
+        fillPaint.setColor(LiquidGlassTheme.withAlpha(pressed ? 0xFFFFFF : 0x000000,
+                Math.round((pressed ? 0x36 : 0x2A) * opacity)));
         c.drawCircle(cx, cy, r, fillPaint);
 
-        // Subtle inner crystal ring
-        strokePaint.setStrokeWidth(Math.max(1.0f, r * 0.030f));
-        strokePaint.setColor(LiquidGlassTheme.withAlpha(accentRgb, Math.round((pressed ? 0xAA : 0x46) * opacity)));
-        c.drawCircle(cx, cy, r * 0.86f, strokePaint);
-
-        // Crisp outer rim
-        strokePaint.setStrokeWidth(Math.max(1.6f, r * (selectedForEdit ? 0.080f : (isPrimary ? 0.052f : 0.044f))));
+        // Minimalist crisp pure-white hairline border (Genshin Impact HUD style)
+        strokePaint.setStrokeWidth(Math.max(1.3f, r * (selectedForEdit ? 0.072f : 0.036f)));
         strokePaint.setColor(selectedForEdit ? 0xFFFFD43B
-                : LiquidGlassTheme.withAlpha(pressed ? 0xFFFFFF : accentRgb, Math.round((pressed ? 0xFF : 0xBA) * opacity)));
+                : LiquidGlassTheme.withAlpha(0xFFFFFF, Math.round((pressed ? 0xF5 : 0x8C) * opacity)));
         c.drawCircle(cx, cy, r, strokePaint);
 
-        // Luminous RPG emblem bitmap
+        // Crisp pure-white RPG emblem bitmap
         Bitmap bmp = icons[slot];
         if (bmp != null && !bmp.isRecycled()) {
             float half = r * 0.72f;
             dst.set(cx - half, cy - half, cx + half, cy + half);
-            bmpPaint.setAlpha(Math.max(36, Math.min(255, Math.round((pressed ? 255f : 238f) * opacity))));
-            bmpPaint.setColorFilter(pressed ? (isSpecial ? pressedGoldFilter : pressedCrystalFilter) : null);
+            bmpPaint.setAlpha(Math.max(36, Math.min(255, Math.round((pressed ? 255f : 236f) * opacity))));
+            bmpPaint.setColorFilter(pressed ? pressedWhiteFilter : null);
             c.drawBitmap(bmp, null, dst, bmpPaint);
             bmpPaint.setColorFilter(null);
         }
 
-        // Subtle action hint label
+        // Clean white action hint label
         if (hint != null && !hint.isEmpty()) {
-            float hs = r * 0.27f;
+            float hs = r * 0.26f;
             textPaint.setTextSize(hs);
-            textPaint.setColor(LiquidGlassTheme.withAlpha(isSpecial ? 0xFEF08A : 0xE2E8F0, Math.round(0xCC * opacity)));
+            textPaint.setColor(LiquidGlassTheme.withAlpha(0xFFFFFF, Math.round(0xC0 * opacity)));
             if (hintSide < 0) {
                 textPaint.setTextAlign(Paint.Align.RIGHT);
                 c.drawText(hint, cx - r * 1.12f, cy + hs * 0.35f, textPaint);

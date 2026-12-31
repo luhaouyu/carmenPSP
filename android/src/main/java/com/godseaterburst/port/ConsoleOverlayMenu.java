@@ -97,7 +97,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
             header.setGravity(Gravity.CENTER_VERTICAL);
 
             View accentBar = new View(ctx);
-            accentBar.setBackgroundColor(BuildConfig.IS_DISSIDIA ? 0xFF38BDF8 : 0xFFDC2626);
+            accentBar.setBackgroundColor(BuildConfig.IS_DISSIDIA ? 0xFFE2E8F0 : 0xFFDC2626);
             LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(dp(3), dp(18));
             barLp.rightMargin = dp(10);
             header.addView(accentBar, barLp);
@@ -115,7 +115,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
             subtitle.setTextSize(14);
             subtitle.setLetterSpacing(0.08f);
             subtitle.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-            subtitle.setTextColor(BuildConfig.IS_DISSIDIA ? 0xFF60A5FA : 0xFFEF4444);
+            subtitle.setTextColor(BuildConfig.IS_DISSIDIA ? 0xFFCBD5E1 : 0xFFEF4444);
             header.addView(subtitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView closeBtn = new TextView(ctx);

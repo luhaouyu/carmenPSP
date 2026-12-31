@@ -223,7 +223,7 @@ bool is_hle_firmware_module(const std::string &path) {
         "libfont", "libdeflt", "libccc", "libmd5", "libatrac3plus", "libmpeg",
         "audiocodec", "videocodec", "mpegbase", "sc_sascore", "pspnet",
         "ifhandle", "avcodec", "libhttp", "libssl", "libparse",
-        "libaac", "libmp3", "libmp4", "mpeg_vsh", "npdrm",
+        "libaac", "libmp3", "libmp4", "mpeg_vsh", "npdrm", "libsuppreacc",
     };
     for (const char *tag : kFirmwareNames) {
         if (low.find(tag) != std::string::npos) return true;
@@ -428,7 +428,10 @@ std::uint32_t load_user_prx(Runtime &rt, std::vector<std::uint8_t> bytes, const 
         mod.mem_block_uid = block->uid;
         mod.base = block->address;
         mod.size = block->size;
-        mod.entry_addr = elf.runtime_entry(load_base);
+        const std::uint32_t raw_entry = elf.runtime_entry(load_base);
+        const bool valid_entry = (raw_entry != 0u) && ((raw_entry & 3u) == 0u) &&
+                                 (raw_entry >= mod.base) && (raw_entry < mod.base + mod.size);
+        mod.entry_addr = valid_entry ? raw_entry : 0u;
         mod.start_addr = mod.entry_addr;
 
         const auto &segs = elf.segments();
@@ -605,7 +608,9 @@ void StartModule(Runtime &rt, Context &ctx) {
 
     auto &ms = misc_state(rt);
     const auto it = ms.modules.find(modid);
-    if (it == ms.modules.end() || it->second.is_hle_stub || it->second.start_addr == 0u) {
+    if (it == ms.modules.end() || it->second.is_hle_stub || it->second.start_addr == 0u ||
+        (it->second.start_addr & 3u) != 0u) {
+        if (it != ms.modules.end()) it->second.started = true;
         if (status_ptr != 0u) rt.memory().store32(status_ptr, 0u);
         ret(ctx, static_cast<std::uint32_t>(modid));
         return;
