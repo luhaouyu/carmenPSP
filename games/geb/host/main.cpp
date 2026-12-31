@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -133,6 +134,8 @@ int main(int argc, char **argv) {
         opts.adhoc_nickname = "GodEater";
         opts.adhoc_product_code = "ULUS10563";
         opts.osk_default_text = "GodEater";
+        const char *env_n60 = std::getenv("CARMEN_NATIVE_60FPS");
+        opts.native_60fps = (env_n60 == nullptr || env_n60[0] != '0');
 
         std::error_code ec;
         fs::create_directories(opts.memstick_root, ec);
@@ -149,7 +152,9 @@ int main(int argc, char **argv) {
 #if defined(MHF_HAS_FRONTEND)
         mhf::psp::Frontend fe;
         fe.set_renderer("vulkan"); // Default to hardware Vulkan 1.1 GE backend (MHF_RENDERER=gl overrides)
-        const int target_fps = 60; // 60 FPS only
+        // When true native 60 FPS patch is active, pass 30 to Frontend so VkBackend runs factor=1 (zero fake
+        // interpolation, zero tape/match_v2/scratch overhead — presents all 60 real frames/sec directly!).
+        const int target_fps = opts.native_60fps ? 30 : 60;
         mhf::psp::TextureFilter tf = mhf::psp::TextureFilter::Auto;
         if (cfg.texture_filter == 1) tf = mhf::psp::TextureFilter::Linear;
         else if (cfg.texture_filter == 2) tf = mhf::psp::TextureFilter::Nearest;

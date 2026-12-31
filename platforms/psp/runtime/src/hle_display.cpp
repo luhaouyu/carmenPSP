@@ -95,6 +95,13 @@ void DisplaySetFrameBuf(Runtime &rt, Context &ctx) {
     d.framebuffer = arg(ctx, 0);
     if (arg(ctx, 1) != 0) d.stride = arg(ctx, 1);
     d.pixel_format = arg(ctx, 2);
+    // carmenPSP True Native 60 FPS patch for Gods Eater Burst (ULUS10563):
+    // Clears the internal frame-interval word at 0x08A6B418 (0=60fps, 1=30fps) so the game engine itself ticks
+    // input, camera, combat, and skeletal animations at true 60 Hz (speed-fixed in PRX loader).
+    if (rt.options().native_60fps && rt.options().adhoc_product_code == "ULUS10563" &&
+        rt.memory().contains(0x08A6B418u, 4u)) {
+        rt.memory().store32(0x08A6B418u, 0u);
+    }
     ++d.frames;
     rt.note_frame();
     ge_present(rt, d.framebuffer, d.stride, d.pixel_format);

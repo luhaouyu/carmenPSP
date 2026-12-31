@@ -2348,7 +2348,8 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                         }
                         impl->tel_fps.store(shown_fps, std::memory_order_relaxed);
                         impl->tel_ms.store(shown_ms, std::memory_order_relaxed);
-                        impl->tel_speed.store(std::min(200.0f, (gfps / 30.0f) * 100.0f), std::memory_order_relaxed);
+                        const float base_hz = runtime->options().native_60fps ? 60.0f : 30.0f;
+                        impl->tel_speed.store(std::min(200.0f, (gfps / base_hz) * 100.0f), std::memory_order_relaxed);
                         impl->tel_last_time = tnow;
                         impl->tel_last_frames = fnow;
                         impl->tel_last_presented = pnow;

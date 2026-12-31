@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -61,8 +62,10 @@ Sint16 to_axis(float v) {
 void push_config_locked() {
     if (!g_frontend) return;
     const bool wide = (g_cfg.aspect_mode != 0);
-    constexpr int kTargetFps = 60; // 60 FPS only (interpolated from the PSP's 30 FPS frames)
-    const int fps = kTargetFps;
+    const char *env_n60 = std::getenv("CARMEN_NATIVE_60FPS");
+    const bool native_60 = (env_n60 == nullptr || env_n60[0] != '0');
+    // Native 60 FPS mode disables fake frame interpolation (factor=1) so every real 60 Hz frame presents directly.
+    const int fps = native_60 ? 30 : 60;
     g_frontend->set_external_config(g_cfg.render_scale, fps, wide, g_cfg.texture_filter, g_cfg.smaa,
                                     g_cfg.master_volume, g_cfg.muted);
     g_frontend->set_external_pause(g_overlay_open);

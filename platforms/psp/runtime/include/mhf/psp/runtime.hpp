@@ -114,6 +114,9 @@ struct RuntimeOptions {
     // A font file of the player's (TrueType or OpenType) drawn instead of Liberation Sans; the characters it lacks still
     // come from Liberation Sans and Noto Sans JP. Empty, or a file that cannot be read: Liberation Sans.
     std::filesystem::path custom_font;
+    // carmenPSP: true native 60 FPS game patch (disables 30 FPS limiter & applies 0.5x delta-time PRX speed fixes,
+    // allowing VkBackend to run with factor=1 zero-interpolation latency like a native PC engine).
+    bool native_60fps = false;
 };
 
 class Runtime {

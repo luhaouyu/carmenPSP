@@ -486,6 +486,27 @@ std::uint32_t load_user_prx(Runtime &rt, std::vector<std::uint8_t> bytes, const 
             linked_vars = link_var_imports(rt, *info, mod.name, unresolved_vars);
         }
 
+        // carmenPSP True Native 60 FPS speed-fix patches for Gods Eater Burst (ULUS10563):
+        // Base-address-independent RVA patches converting `lui $at, 0x3F80` (1.0f) -> `lui $at, 0x3F00` (0.5f)
+        // so movement, attacks, and animations run at exact 1.0x speed at native 60 Hz (zero speedup!).
+        if (rt.options().native_60fps && rt.options().adhoc_product_code == "ULUS10563") {
+            auto &mem = rt.memory();
+            auto patch_lui = [&](std::uint32_t rva, const char *label) {
+                const std::uint32_t addr = mod.base + rva;
+                if (mem.contains(addr, 4u) && mem.load32(addr) == 0x3C013F80u) {
+                    mem.store32(addr, 0x3C013F00u);
+                    std::fprintf(stderr, "[carmenPSP/60fps] patched %s (%s + 0x%X @ 0x%08X): 1.0f -> 0.5f\n",
+                                 label, mod.name.c_str(), rva, addr);
+                }
+            };
+            if (mod.name == "god_g999_Base") {
+                patch_lui(0x122A4u, "base speed");
+            } else if (mod.name == "god_g000_Field") {
+                patch_lui(0x21170u, "field movement speed");
+                patch_lui(0x22874u, "field attack speed");
+            }
+        }
+
         const int uid = mod.uid;
         std::fprintf(stderr,
                      "[prx] loaded '%s' (%s) uid=0x%X base=0x%08X size=0x%X start=0x%08X gp=0x%08X "
