@@ -1206,6 +1206,9 @@ private:
 
     // Vulkan core objects
     VkRenderPass ge_render_pass_{};
+    VkRenderPass scratch_clear_pass_{}; // TBDR tile-memory pass: CLEAR color+depth, DONT_CARE depth store
+    VkRenderPass scratch_load_pass_{};  // TBDR tile-memory pass: LOAD color, CLEAR/DONT_CARE depth
+    VkRenderPass pending_rp_override_{};
     VkDescriptorSetLayout draw_set_layout_{};
     VkDescriptorSetLayout hw_ubo_set_layout_{};
     VkPipelineLayout draw_pipeline_layout_{};
@@ -1542,6 +1545,21 @@ bool VkBackend::init() {
         return false;
     }
 
+    // Mali/Adreno TBDR tile-memory render passes for 60 FPS scratch_ replay (pipeline-compatible with ge_render_pass_):
+    // Depth/stencil is cleared in on-chip tile SRAM and discarded (STORE_OP_DONT_CARE) instead of flushing 4+ MB to DRAM!
+    atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    if (!vk::check(api_.vkCreateRenderPass(dev_, &rp, nullptr, &scratch_clear_pass_), "vkCreateRenderPass (TBDR clear)")) {
+        return false;
+    }
+    atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (!vk::check(api_.vkCreateRenderPass(dev_, &rp, nullptr, &scratch_load_pass_), "vkCreateRenderPass (TBDR load)")) {
+        return false;
+    }
+
     // Descriptor pool for Presenter's per-frame game & overlay sets.
     VkDescriptorPoolSize psize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<std::uint32_t>(kFrames * 2)};
     auto pdp = vk::make<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
@@ -1690,6 +1708,8 @@ void VkBackend::shutdown() {
     if (hw_ubo_set_layout_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorSetLayout(dev_, hw_ubo_set_layout_, nullptr);
     if (draw_set_layout_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorSetLayout(dev_, draw_set_layout_, nullptr);
     if (ge_render_pass_ != VK_NULL_HANDLE) api_.vkDestroyRenderPass(dev_, ge_render_pass_, nullptr);
+    if (scratch_clear_pass_ != VK_NULL_HANDLE) api_.vkDestroyRenderPass(dev_, scratch_clear_pass_, nullptr);
+    if (scratch_load_pass_ != VK_NULL_HANDLE) api_.vkDestroyRenderPass(dev_, scratch_load_pass_, nullptr);
     for (VkSampler s : samplers_) {
         if (s != VK_NULL_HANDLE) api_.vkDestroySampler(dev_, s, nullptr);
     }
@@ -1932,8 +1952,18 @@ void VkBackend::begin_render_pass(RenderTarget &rt) {
     if (in_render_pass_) end_render_pass();
     transition(rt.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     transition(rt.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    VkRenderPass rp = ge_render_pass_;
+    VkClearValue clears[2]{};
+    clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    clears[1].depthStencil = {1.0f, 0u};
     auto bi = vk::make<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-    bi.renderPass = ge_render_pass_;
+    if (pending_rp_override_ != VK_NULL_HANDLE) {
+        rp = pending_rp_override_;
+        pending_rp_override_ = VK_NULL_HANDLE;
+        bi.clearValueCount = 2;
+        bi.pClearValues = clears;
+    }
+    bi.renderPass = rp;
     bi.framebuffer = rt.fb;
     bi.renderArea = {{0, 0}, {rt.color.w, rt.color.h}};
     api_.vkCmdBeginRenderPass(cb(), &bi, VK_SUBPASS_CONTENTS_INLINE);
@@ -2994,6 +3024,19 @@ void VkBackend::submit_pending() {
         }
     }
 
+    // Pre-transition sampled textures before opening the render pass so Mali/Adreno TBDR stays in ONE unbroken pass!
+    if (!in_render_pass_) {
+        for (const PendingDraw &d : pending_) {
+            if (d.setup.texture_id == 0) continue;
+            if (VkImg *im = find_image(d.setup.texture_id);
+                im != nullptr && im->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                const auto tgt = targets_.find(d.setup.target);
+                if (tgt != targets_.end() && tgt->second.color.id == im->id) continue;
+                transition(*im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
+        }
+    }
+
     VkCommandBuffer cmd = cb();
     for (const PendingDraw &d : pending_) {
         const auto it = targets_.find(d.setup.target);
@@ -3943,20 +3986,31 @@ void VkBackend::render_between(const RenderTarget &shown, const std::vector<Tape
         allocate_target(scratch_, shown.height);
     }
 
-    // Start from the previous picture's color and a fresh depth/stencil buffer.
+    // Mali/Adreno TBDR optimization:
+    // - Never vkCmdClearDepthStencilImage(scratch_.depth): hardware tile SRAM LOAD_OP_CLEAR + STORE_OP_DONT_CARE
+    //   keeps depth/stencil completely on-chip with ZERO external DRAM read/write (~6-10 MB/frame saved)!
+    // - When the first draw is a full RGB clear, also skip vkCmdCopyImage(before_slot -> scratch_.color)!
     end_render_pass();
-    transition(before_slot, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    transition(scratch_.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageCopy ic{};
-    ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    ic.extent = {scratch_.color.w, scratch_.color.h, 1};
-    api_.vkCmdCopyImage(cb(), before_slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch_.color.image,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
-    transition(scratch_.depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkClearDepthStencilValue d0{1.0f, 0u};
-    VkImageSubresourceRange dr{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
-    api_.vkCmdClearDepthStencilImage(cb(), scratch_.depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &d0, 1, &dr);
+    const bool first_is_rgb_clear = !now.empty() && ((key_reg(now.front().setup.key, kClearMode) & 0x101u) == 0x101u);
+    if (!first_is_rgb_clear) {
+        transition(before_slot, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        transition(scratch_.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy ic{};
+        ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        ic.extent = {scratch_.color.w, scratch_.color.h, 1};
+        api_.vkCmdCopyImage(cb(), before_slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch_.color.image,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    }
+    // Pre-transition every texture referenced by `now` BEFORE starting the single TBDR render pass.
+    for (const TapeEntry &entry : now) {
+        if (entry.setup.texture_id == 0) continue;
+        if (VkImg *im = find_image(entry.setup.texture_id);
+            im != nullptr && im->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            transition(*im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+    pending_rp_override_ = first_is_rgb_clear ? scratch_clear_pass_ : scratch_load_pass_;
 
     std::vector<Camera> cameras(flip_.cameras.size());
     for (std::size_t i = 0; i < cameras.size(); ++i) cameras[i] = between(flip_.cameras_before[i], flip_.cameras[i], t);
@@ -4122,6 +4176,7 @@ void VkBackend::render_between(const RenderTarget &shown, const std::vector<Tape
             }
         }
     }
+    pending_rp_override_ = VK_NULL_HANDLE;
     ++pacing_totals_[PacingEvent::Generated];
     have_state_ = false;
 }

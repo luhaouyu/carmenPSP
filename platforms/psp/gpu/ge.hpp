@@ -214,6 +214,18 @@ private:
     std::vector<Vertex> verts_; // draw_primitive's vertices, kept between draws so that a draw allocates nothing
     std::vector<Vertex> screen_verts_;
     std::vector<std::uint8_t> screen_flags_;
+    struct DecodedMeshEntry {
+        std::uint32_t vaddr{}, iaddr{}, vt{}, count{};
+        std::uint8_t type{};
+        std::uint64_t data_hash{};
+        std::vector<HwVertex> verts;
+        std::vector<std::uint32_t> indices;
+        float local_samples[4][3]{};
+        std::uint32_t sample_count{};
+    };
+    static constexpr std::size_t kMeshCacheSlots = 8192;
+    std::vector<DecodedMeshEntry> mesh_cache_;
+    std::size_t mesh_cache_bytes_{0};
     std::vector<HwVertex> hw_verts_;
     std::vector<std::uint32_t> hw_indices_;
     std::vector<std::uint32_t> hw_raw_idx_;
