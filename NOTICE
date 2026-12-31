@@ -1,0 +1,19 @@
+carmenPSP — Reusable PSP Static Recompilation Base for Android (ARM64) & PC (Windows x64)
+Copyright (C) 2026 Carmenestar (luhaouyu)
+Official repository: https://github.com/luhaouyu/carmenPSP
+
+Upstream Foundations:
+- MHForever (https://github.com/Mango77x/MHForever) — GPL-3.0
+- PPSSPP PrxDecrypter / libkirk (https://github.com/hrydgard/ppsspp) — GPL-2.0+
+
+This project is free software licensed under the GNU General Public License
+version 3.0 (GPL-3.0). See the LICENSE file for the full license text.
+
+Redistribution & Modification Notice (GNU GPL-3.0 Sections 4, 5, and 6):
+1. All copyright notices, author attribution ("Carmenestar (luhaouyu)"), and
+   upstream credits MUST be kept intact.
+2. Any modified version or fork MUST carry prominent notices stating that you
+   modified the original work and giving a relevant date (GPL-3.0 Section 5(a)).
+3. Any redistribution of compiled/re-signed APKs or binaries MUST be accompanied
+   by the exact, complete Corresponding Source Code matching those binaries
+   (GPL-3.0 Section 6).

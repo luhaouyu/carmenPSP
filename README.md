@@ -56,7 +56,10 @@ Current working title in this repository: **Gods Eater Burst (PSP, USA `ULUS1056
 | `MHF_ISO_CACHE_MB` | `16` | ISO9660 LRU disc cache size in MB |
 
 ## Credits & Upstream Foundations
-- **carmenPSP Maintainer & Mobile Vulkan/NEON Architecture:** `carmenestar` (`luhaouyu`) & `Antigravity`
+- **Author & Maintainer (carmenPSP Mobile Vulkan/NEON/AOT-PRX Base):** **Carmenestar ([luhaouyu](https://github.com/luhaouyu))** (`https://github.com/luhaouyu/carmenPSP`)
 - **Upstream PSP Static Recompiler & HLE Base:** [MHForever](https://github.com/Mango77x/MHForever) (`psprecomp`, PSP HLE, Vulkan/GLES GE backend) & [PPSSPP](https://github.com/hrydgard/ppsspp) (`PrxDecrypter` / `libkirk`)
 - **Libraries:** SDL3, FFmpeg, xxHash, stb, Basis Universal, Liberation Sans, Noto Sans JP
 - **Showcase Title:** *Gods Eater Burst* © BANDAI NAMCO Entertainment / Shift
+
+## License & Copyright
+**Copyright © 2026 Carmenestar ([luhaouyu](https://github.com/luhaouyu))** — Licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full terms and redistribution requirements (GPL-3.0 Sections 4, 5(a) & 6).
