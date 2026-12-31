@@ -20,6 +20,27 @@ void host_memcpy(Runtime &rt, Context &ctx) {
         auto &mem = rt.memory();
         std::uint8_t *dp = mem.raw_pointer(dst, sz);
         const std::uint8_t *sp = mem.raw_pointer(src, sz);
+        const auto da = reinterpret_cast<std::uintptr_t>(dp);
+        const auto sa = reinterpret_cast<std::uintptr_t>(sp);
+        if (dp != nullptr && sp != nullptr && ((da + sz <= sa) || (sa + sz <= da))) {
+            std::memcpy(dp, sp, sz);
+        } else {
+            for (std::uint32_t i = 0u; i < sz; ++i) {
+                mem.store8(dst + i, mem.load8(src + i));
+            }
+        }
+    }
+    ret(ctx, dst);
+}
+
+void host_memmove(Runtime &rt, Context &ctx) {
+    const std::uint32_t dst = arg(ctx, 0);
+    const std::uint32_t src = arg(ctx, 1);
+    const std::uint32_t sz = arg(ctx, 2);
+    if (sz > 0u) {
+        auto &mem = rt.memory();
+        std::uint8_t *dp = mem.raw_pointer(dst, sz);
+        const std::uint8_t *sp = mem.raw_pointer(src, sz);
         if (dp != nullptr && sp != nullptr) {
             std::memmove(dp, sp, sz);
         } else {
@@ -30,8 +51,6 @@ void host_memcpy(Runtime &rt, Context &ctx) {
     }
     ret(ctx, dst);
 }
-
-void host_memmove(Runtime &rt, Context &ctx) { host_memcpy(rt, ctx); }
 
 void host_memset(Runtime &rt, Context &ctx) {
     const std::uint32_t dst = arg(ctx, 0);

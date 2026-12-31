@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
             rt.enable_patch("native_60fps");
         }
         const char *env_aot_prx = std::getenv("CARMEN_AOT_PRX");
-        if (env_aot_prx != nullptr && env_aot_prx[0] == '1') {
+        if (env_aot_prx == nullptr || env_aot_prx[0] != '0') {
             rt.add_prx_overlay("god_g999_Base", 0x08B9A600u, mhf::psp::generated::geb_prx_base_program());
             rt.add_prx_overlay("god_g000_Field", 0x08B9A600u, mhf::psp::generated::geb_prx_field_program());
             log_line("Registered AOT native PRX overlays: god_g999_Base (97.8%), god_g000_Field (99.6%)");

@@ -45,10 +45,12 @@ void KernelMemcpy(Runtime &rt, Context &ctx) {
     const std::uint32_t sz = arg(ctx, 2);
     auto &mem = rt.memory();
     if (sz > 0u) {
-        const bool non_overlapping = (dst + sz <= src) || (src + sz <= dst);
-        std::uint8_t *dp = non_overlapping ? mem.raw_pointer(dst, sz) : nullptr;
-        const std::uint8_t *sp = non_overlapping ? mem.raw_pointer(src, sz) : nullptr;
-        if (dp != nullptr && sp != nullptr) {
+        std::uint8_t *dp = mem.raw_pointer(dst, sz);
+        const std::uint8_t *sp = mem.raw_pointer(src, sz);
+        const auto da = reinterpret_cast<std::uintptr_t>(dp);
+        const auto sa = reinterpret_cast<std::uintptr_t>(sp);
+        const bool non_overlapping = (dp != nullptr && sp != nullptr) && ((da + sz <= sa) || (sa + sz <= da));
+        if (non_overlapping) {
             std::memcpy(dp, sp, sz);
         } else {
             for (std::uint32_t i = 0; i < sz; ++i) {
