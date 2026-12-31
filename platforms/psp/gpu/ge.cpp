@@ -733,6 +733,251 @@ void Ge::draw_primitive(std::uint32_t data) {
     const float vp_cx_off = vp_cx - off_x;
     const float vp_cy_off = vp_cy - off_y;
 
+    // carmenPSP Full GPU Hardware T&L fast path: offloads 8-bone skinning, World/View/Proj transform,
+    // PSP 4-light Phong/Blinn-Phong lighting, TexGen, fog, and hardware clipping to Vulkan draw_hw.vert.
+    const bool clear_mode = (regs_[kClearMode] & 1u) != 0;
+    const bool flat_shade = (regs_[kShadeMode] & 1u) == 0;
+    if (backend_ != nullptr && backend_->supports_hw_tl() && !through && !clear_mode && !flat_shade && morphs == 1u &&
+        tex_map != 2u && count >= 3u && (type == 3u || type == 4u || type == 5u)) {
+        constexpr float kInv255 = 1.0f / 255.0f;
+        HwUniforms ubo{};
+        auto pack_mat43 = [](const Matrix43 &m, float out[16]) {
+            out[0] = m.m[0];  out[1] = m.m[1];  out[2] = m.m[2];   out[3] = 0.0f;
+            out[4] = m.m[3];  out[5] = m.m[4];  out[6] = m.m[5];   out[7] = 0.0f;
+            out[8] = m.m[6];  out[9] = m.m[7];  out[10] = m.m[8];  out[11] = 0.0f;
+            out[12] = m.m[9]; out[13] = m.m[10]; out[14] = m.m[11]; out[15] = 1.0f;
+        };
+        pack_mat43(world_, ubo.world);
+        std::memcpy(ubo.clip_from_world, vp.m.data(), 64);
+        if (tex_map == 1u) pack_mat43(texgen_, ubo.texgen);
+
+        const unsigned active_bones = (weight_fmt != 0u) ? std::min(weight_count, 8u) : 0u;
+        for (unsigned b = 0; b < active_bones; ++b) {
+            const Matrix43 &bm = bones_[b];
+            float *dst = ubo.bones + b * 12u;
+            dst[0] = bm.m[0]; dst[1] = bm.m[3]; dst[2] = bm.m[6]; dst[3] = bm.m[9];
+            dst[4] = bm.m[1]; dst[5] = bm.m[4]; dst[6] = bm.m[7]; dst[7] = bm.m[10];
+            dst[8] = bm.m[2]; dst[9] = bm.m[5]; dst[10] = bm.m[8]; dst[11] = bm.m[11];
+        }
+        ubo.view_z_row[0] = view_.m[2]; ubo.view_z_row[1] = view_.m[5];
+        ubo.view_z_row[2] = view_.m[8]; ubo.view_z_row[3] = view_.m[11];
+        ubo.vp_scale_off[0] = vp_sx; ubo.vp_scale_off[1] = vp_sy;
+        ubo.vp_scale_off[2] = vp_cx_off; ubo.vp_scale_off[3] = vp_cy_off;
+        ubo.vp_z_fog[0] = vp_sz; ubo.vp_z_fog[1] = vp_cz;
+        ubo.vp_z_fog[2] = fog1; ubo.vp_z_fog[3] = fog2;
+        ubo.tex_xform[0] = tex_su; ubo.tex_xform[1] = tex_sv;
+        ubo.tex_xform[2] = tex_ou; ubo.tex_xform[3] = tex_ov;
+        for (int i = 0; i < 4; ++i) ubo.mat_ambient[i] = mat_col[i] * kInv255;
+
+        if (lighting) {
+            const LightSetup &s = light_setup_;
+            for (int i = 0; i < 4; ++i) {
+                ubo.mat_ambient[i] = s.ambient[i] * kInv255;
+                ubo.global_ambient[i] = s.global[i] * kInv255;
+            }
+            for (int i = 0; i < 3; ++i) {
+                ubo.mat_diffuse[i] = s.diffuse[i] * kInv255;
+                ubo.mat_specular[i] = s.specular[i] * kInv255;
+                ubo.mat_emissive[i] = s.emissive[i] * kInv255;
+            }
+            ubo.mat_diffuse[3] = s.shininess;
+            for (unsigned i = 0; i < 4; ++i) {
+                const LightSetup::Light &l = s.lights[i];
+                if (!l.on) continue;
+                const float *p = (l.kind == 0u) ? l.direction : l.lp;
+                ubo.light_pos[i][0] = p[0]; ubo.light_pos[i][1] = p[1]; ubo.light_pos[i][2] = p[2];
+                ubo.light_pos[i][3] = static_cast<float>(l.kind);
+                ubo.light_dir[i][0] = l.ld_norm[0]; ubo.light_dir[i][1] = l.ld_norm[1]; ubo.light_dir[i][2] = l.ld_norm[2];
+                ubo.light_dir[i][3] = static_cast<float>(l.comp);
+                ubo.light_att[i][0] = l.att[0]; ubo.light_att[i][1] = l.att[1]; ubo.light_att[i][2] = l.att[2];
+                ubo.light_att[i][3] = l.cutoff;
+                for (int c = 0; c < 3; ++c) {
+                    ubo.light_amb[i][c] = l.lac[c] * kInv255;
+                    ubo.light_dif[i][c] = l.ldc[c] * kInv255;
+                    ubo.light_spc[i][c] = l.lsc[c] * kInv255;
+                }
+                ubo.light_amb[i][3] = l.spot_exp;
+                ubo.light_dif[i][3] = 1.0f;
+            }
+        }
+        ubo.hw_flags[0] = active_bones;
+        ubo.hw_flags[1] = (lighting ? 1u : 0u) |
+                          (color_fmt != 0u ? 2u : 0u) |
+                          ((lighting && light_setup_.reverse_normal) ? 4u : 0u) |
+                          ((lighting && light_setup_.separate) ? 8u : 0u) |
+                          (fog_enable ? 16u : 0u) |
+                          ((lighting ? (light_setup_.update & 7u) : 0u) << 5u) |
+                          ((tex_map & 3u) << 8u) |
+                          ((tex_src & 3u) << 10u) |
+                          ((lighting && light_setup_.any_light_on) ? 4096u : 0u);
+
+        auto decode_hw = [&](const std::uint8_t *raw_v, HwVertex &hv) {
+            if (raw_v == nullptr) {
+                hv = HwVertex{};
+                return;
+            }
+            const std::uint8_t *pp = raw_v + layout.pos_offset;
+            if (pf == 1u) {
+                for (unsigned k = 0; k < 3; ++k) hv.pos[k] = static_cast<float>(static_cast<std::int8_t>(pp[k])) * (1.0f / 128.0f);
+            } else if (pf == 2u) {
+                for (unsigned k = 0; k < 3; ++k) hv.pos[k] = static_cast<float>(static_cast<std::int16_t>(load_u16_raw(pp + k * 2u))) * (1.0f / 32768.0f);
+            } else {
+                for (unsigned k = 0; k < 3; ++k) hv.pos[k] = load_f32_raw(pp + k * 4u);
+            }
+            if (normal_fmt != 0u && need_normal) {
+                const std::uint8_t *np = raw_v + layout.normal_offset;
+                if (normal_fmt == 1u) {
+                    for (unsigned k = 0; k < 3; ++k) hv.normal[k] = static_cast<float>(static_cast<std::int8_t>(np[k])) * (1.0f / 128.0f);
+                } else if (normal_fmt == 2u) {
+                    for (unsigned k = 0; k < 3; ++k) hv.normal[k] = static_cast<float>(static_cast<std::int16_t>(load_u16_raw(np + k * 2u))) * (1.0f / 32768.0f);
+                } else {
+                    for (unsigned k = 0; k < 3; ++k) hv.normal[k] = load_f32_raw(np + k * 4u);
+                }
+            } else {
+                hv.normal[0] = hv.normal[1] = hv.normal[2] = 0.0f;
+            }
+            if (tc_fmt != 0u) {
+                const std::uint8_t *tp = raw_v + layout.tc_offset;
+                if (tc_fmt == 1u) {
+                    hv.uv[0] = static_cast<float>(tp[0]) * (1.0f / 128.0f);
+                    hv.uv[1] = static_cast<float>(tp[1]) * (1.0f / 128.0f);
+                } else if (tc_fmt == 2u) {
+                    hv.uv[0] = static_cast<float>(load_u16_raw(tp)) * (1.0f / 32768.0f);
+                    hv.uv[1] = static_cast<float>(load_u16_raw(tp + 2u)) * (1.0f / 32768.0f);
+                } else {
+                    hv.uv[0] = load_f32_raw(tp);
+                    hv.uv[1] = load_f32_raw(tp + 4u);
+                }
+            } else {
+                hv.uv[0] = hv.uv[1] = 0.0f;
+            }
+            if (color_fmt != 0u) {
+                const std::uint8_t *cp = raw_v + layout.color_offset;
+                const std::uint32_t abgr = (color_fmt == 7u) ? load_u32_raw(cp) : decode16(load_u16_raw(cp), color_fmt - 4u);
+                std::memcpy(hv.color, &abgr, 4);
+            } else {
+                hv.color[0] = hv.color[1] = hv.color[2] = hv.color[3] = 255u;
+            }
+            if (active_bones > 0u) {
+                const std::uint8_t *wp = raw_v + layout.weight_offset;
+                float w[8] = {};
+                if (weight_fmt == 1u) {
+                    for (unsigned k = 0; k < active_bones; ++k) w[k] = static_cast<float>(wp[k]) * (1.0f / 128.0f);
+                } else if (weight_fmt == 2u) {
+                    for (unsigned k = 0; k < active_bones; ++k) w[k] = static_cast<float>(load_u16_raw(wp + k * 2u)) * (1.0f / 32768.0f);
+                } else {
+                    for (unsigned k = 0; k < active_bones; ++k) w[k] = load_f32_raw(wp + k * 4u);
+                }
+                std::memcpy(hv.weights0, w, 16);
+                std::memcpy(hv.weights1, w + 4, 16);
+            }
+        };
+
+        auto emit_tri_indices = [&](const auto &get_idx) {
+            hw_indices_.clear();
+            if (type == 3u) {
+                hw_indices_.reserve((count / 3u) * 3u);
+                for (unsigned i = 0; i + 2 < count; i += 3) {
+                    const std::uint32_t i0 = get_idx(i), i1 = get_idx(i + 1), i2 = get_idx(i + 2);
+                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                    hw_indices_.push_back(i0); hw_indices_.push_back(i1); hw_indices_.push_back(i2);
+                }
+            } else if (type == 4u) {
+                hw_indices_.reserve((count - 2u) * 3u);
+                for (unsigned i = 0; i + 2 < count; ++i) {
+                    const std::uint32_t i0 = get_idx(i), i1 = get_idx(i + 1), i2 = get_idx(i + 2);
+                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                    if ((i & 1u) == 0u) {
+                        hw_indices_.push_back(i0); hw_indices_.push_back(i1); hw_indices_.push_back(i2);
+                    } else {
+                        hw_indices_.push_back(i1); hw_indices_.push_back(i0); hw_indices_.push_back(i2);
+                    }
+                }
+            } else {
+                hw_indices_.reserve((count - 2u) * 3u);
+                const std::uint32_t i0 = get_idx(0);
+                for (unsigned i = 1; i + 1 < count; ++i) {
+                    const std::uint32_t i1 = get_idx(i), i2 = get_idx(i + 1);
+                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                    hw_indices_.push_back(i0); hw_indices_.push_back(i1); hw_indices_.push_back(i2);
+                }
+            }
+        };
+
+        std::size_t draw_vcount = 0;
+        if (index_format == 0u) {
+            const std::uint8_t *vbase = host(vaddr, count * vsize);
+            hw_verts_.resize(count);
+            for (unsigned i = 0; i < count; ++i) {
+                const std::uint8_t *rv = (vbase != nullptr) ? (vbase + i * vsize) : host(vaddr + i * vsize, vsize);
+                decode_hw(rv, hw_verts_[i]);
+            }
+            if (type == 3u) {
+                hw_indices_.clear();
+                draw_vcount = (count / 3u) * 3u;
+            } else {
+                emit_tri_indices([](unsigned i) { return i; });
+                draw_vcount = hw_verts_.size();
+            }
+            regs_[kVaddr] = vaddr + count * vsize;
+        } else {
+            const std::uint32_t idx_bytes = index_format == 1u ? 1u : (index_format == 2u ? 2u : 4u);
+            const std::uint8_t *ibase = host(iaddr, count * idx_bytes);
+            hw_raw_idx_.resize(count);
+            std::uint32_t min_idx = 0xFFFFFFFFu, max_idx = 0u;
+            for (unsigned i = 0; i < count; ++i) {
+                std::uint32_t idx = 0u;
+                if (ibase != nullptr) {
+                    idx = index_format == 1u ? ibase[i]
+                        : index_format == 2u ? load_u16_raw(ibase + i * 2u)
+                                             : load_u32_raw(ibase + i * 4u);
+                } else {
+                    idx = index_format == 1u ? rd8(iaddr + i)
+                        : index_format == 2u ? rd16(iaddr + i * 2u)
+                                             : rd32(iaddr + i * 4u);
+                }
+                hw_raw_idx_[i] = idx;
+                min_idx = std::min(min_idx, idx);
+                max_idx = std::max(max_idx, idx);
+            }
+            const std::uint32_t span = (max_idx >= min_idx) ? (max_idx - min_idx + 1u) : 0u;
+            if (span > 0u && span <= 4096u && span <= count * 2u) {
+                const std::uint8_t *vbase = host(vaddr + min_idx * vsize, span * vsize);
+                hw_verts_.resize(span);
+                for (std::uint32_t k = 0; k < span; ++k) {
+                    const std::uint8_t *rv = (vbase != nullptr) ? (vbase + k * vsize) : host(vaddr + (min_idx + k) * vsize, vsize);
+                    decode_hw(rv, hw_verts_[k]);
+                }
+                emit_tri_indices([&](unsigned i) { return hw_raw_idx_[i] - min_idx; });
+            } else {
+                hw_verts_.resize(count);
+                for (unsigned i = 0; i < count; ++i) {
+                    decode_hw(host(vaddr + hw_raw_idx_[i] * vsize, vsize), hw_verts_[i]);
+                }
+                emit_tri_indices([](unsigned i) { return i; });
+            }
+            draw_vcount = hw_verts_.size();
+            regs_[kIaddr] = iaddr + count * idx_bytes;
+        }
+
+        const bool is_indexed = (index_format != 0u) || (type != 3u);
+        if (draw_vcount > 0u && (!is_indexed || !hw_indices_.empty())) {
+            // Fast 4-sample world-space centroid for 60 FPS frame matching (negligible CPU cost).
+            float wsum[3] = {0.0f, 0.0f, 0.0f};
+            const std::uint32_t samples = static_cast<std::uint32_t>(std::min<std::size_t>(4u, draw_vcount));
+            for (std::uint32_t s = 0; s < samples; ++s) {
+                const std::size_t idx = (samples > 1u) ? (s * (draw_vcount - 1u)) / (samples - 1u) : 0u;
+                float wp[3];
+                mul43(world_, hw_verts_[idx].pos, wp);
+                wsum[0] += wp[0]; wsum[1] += wp[1]; wsum[2] += wp[2];
+            }
+            backend_->draw_hw(*this, ubo, hw_verts_.data(), draw_vcount,
+                              hw_indices_.empty() ? nullptr : hw_indices_.data(), hw_indices_.size(),
+                              wsum, samples);
+        }
+        return;
+    }
+
     auto decode_and_transform = [&](std::uint32_t addr, const std::uint8_t *raw_v) -> Vertex {
         DecodedVertex in{};
         if (morphs == 1u && raw_v != nullptr) {

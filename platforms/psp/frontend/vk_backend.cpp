@@ -354,6 +354,12 @@ struct TapeEntry {
     std::vector<RawTriangle> raw;
     std::vector<RawRun> runs;
     bool raw_complete = true;
+    // carmenPSP GPU Hardware T&L replay payload (re-projected directly on GPU at 60 FPS).
+    bool is_hw{false};
+    std::uint32_t hw_draw_index{0xFFFFFFFFu};
+    gpu::HwUniforms hw_ubo{};
+    std::vector<gpu::HwVertex> hw_verts;
+    std::vector<std::uint32_t> hw_indices;
 };
 
 bool is_effect(const DrawKey &key) {
@@ -689,6 +695,64 @@ public:
         recording_viewports_.push_back(draw.viewport);
     }
 
+    [[nodiscard]] bool supports_hw_tl() const noexcept override {
+        return hw_tl_enabled_ && draw_hw_vs_ != VK_NULL_HANDLE;
+    }
+
+    void draw_hw(const gpu::Ge &ge, const gpu::HwUniforms &ubo, const gpu::HwVertex *verts, std::size_t vert_count,
+                 const std::uint32_t *indices, std::size_t index_count, const float world_centroid[3],
+                 std::uint32_t centroid_weight) override {
+        if (vert_count == 0u) return;
+        draw_batch();
+        prepare(ge);
+        setup_.layer = draw_layer_;
+        if (shown_target(setup_.target) && (key_reg(setup_.key, kClearMode) & 1u) == 0u) {
+            frame_has_3d_ = true;
+        }
+
+        std::uint32_t draw_idx = 0xFFFFFFFFu;
+        if (interpolate_) {
+            if (!recording_.empty()) {
+                draw_idx = static_cast<std::uint32_t>(recording_.size() - 1u);
+                interpolation::DrawSummary &summary = recording_.back();
+                if (centroid_weight > 0u) {
+                    summary.world_sum[0] += world_centroid[0];
+                    summary.world_sum[1] += world_centroid[1];
+                    summary.world_sum[2] += world_centroid[2];
+                    summary.world_points += centroid_weight;
+                }
+            }
+            if (tape_.size() >= 20000) {
+                tape_.clear();
+                touched_.insert(~0u);
+            }
+            TapeEntry te{};
+            te.setup = setup_;
+            te.is_hw = true;
+            te.hw_draw_index = draw_idx;
+            te.hw_ubo = ubo;
+            te.hw_verts.assign(verts, verts + vert_count);
+            if (indices != nullptr && index_count > 0u) te.hw_indices.assign(indices, indices + index_count);
+            tape_.push_back(std::move(te));
+        }
+
+        PendingDraw pd{};
+        pd.setup = setup_;
+        pd.is_hw = true;
+        pd.hw_vfirst = static_cast<std::uint32_t>(pending_hw_verts_.size());
+        pd.hw_vcount = static_cast<std::uint32_t>(vert_count);
+        pd.hw_ifirst = static_cast<std::uint32_t>(pending_hw_indices_.size());
+        pd.hw_icount = (indices != nullptr) ? static_cast<std::uint32_t>(index_count) : 0u;
+        pd.hw_ubo_idx = static_cast<std::uint32_t>(pending_hw_ubos_.size());
+        pending_hw_verts_.insert(pending_hw_verts_.end(), verts, verts + vert_count);
+        if (indices != nullptr && index_count > 0u) {
+            pending_hw_indices_.insert(pending_hw_indices_.end(), indices, indices + index_count);
+        }
+        pending_hw_ubos_.push_back(ubo);
+        pending_.push_back(pd);
+        if (pending_hw_verts_.size() >= 32768u || pending_hw_ubos_.size() >= 1024u) submit_pending();
+    }
+
     void triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override {
         if (!interpolate_ || !v2_enabled_ || recording_.empty()) return;
         prepare(ge);
@@ -849,9 +913,10 @@ private:
         std::unordered_map<std::uint64_t, VkDescriptorSet> draw_sets;
         std::uint64_t view_gen{};
 
-        // Pre-allocated descriptor sets for vk::Presenter (game image + optional overlay).
+        // Pre-allocated descriptor sets for vk::Presenter (game image + optional overlay) and GPU HW T&L dynamic UBO.
         VkDescriptorSet present_set{};
         VkDescriptorSet overlay_set{};
+        VkDescriptorSet hw_ubo_set{};
 
         // Deferred destruction lists freed once this frame's fence completes.
         std::vector<RetiredImage> retire_images;
@@ -868,6 +933,10 @@ private:
     struct PendingDraw {
         DrawSetup setup;
         std::uint32_t first{}, count{};
+        std::uint32_t hw_vfirst{}, hw_vcount{};
+        std::uint32_t hw_ifirst{}, hw_icount{};
+        std::uint32_t hw_ubo_idx{};
+        bool is_hw{false};
     };
 
     // ---- Vulkan helpers
@@ -903,7 +972,7 @@ private:
     std::uint64_t make_pipeline_key(const DrawSetup &setup, float blend_constants[4], std::uint32_t &stencil_ref,
                                     std::uint32_t &stencil_cmp_mask, std::uint32_t &stencil_write_mask) const;
     VkPipeline get_pipeline(std::uint64_t key);
-    void bind_draw_texture(VkCommandBuffer cmd, VkImg &img, int sampler_idx);
+    void bind_draw_texture(VkCommandBuffer cmd, VkImg &img, int sampler_idx, VkPipelineLayout layout);
     VkSampler sampler_for(bool linear, bool clamp_s, bool clamp_t) const {
         return samplers_[(linear ? 4 : 0) | (clamp_s ? 2 : 0) | (clamp_t ? 1 : 0)];
     }
@@ -920,6 +989,9 @@ private:
     void submit_pending();
     void emit_draw(VkCommandBuffer cmd, const DrawSetup &setup, RenderTarget &rt, VkBuffer vb, VkDeviceSize vb_off,
                    std::uint32_t first, std::uint32_t count);
+    void emit_hw_draw(VkCommandBuffer cmd, const DrawSetup &setup, RenderTarget &rt, VkBuffer vb, VkDeviceSize vb_off,
+                      std::uint32_t vfirst, std::uint32_t vcount, VkBuffer ib, VkDeviceSize ib_off,
+                      std::uint32_t ifirst, std::uint32_t icount, std::uint32_t ubo_dyn_off);
     void update_stretch();
     void apply_live_scale();
     void apply_live_fps();
@@ -1056,17 +1128,26 @@ private:
     // Vulkan core objects
     VkRenderPass ge_render_pass_{};
     VkDescriptorSetLayout draw_set_layout_{};
+    VkDescriptorSetLayout hw_ubo_set_layout_{};
     VkPipelineLayout draw_pipeline_layout_{};
-    VkShaderModule draw_vs_{}, draw_fs_{}, draw_fs_opaque_{};
+    VkPipelineLayout hw_pipeline_layout_{};
+    VkShaderModule draw_vs_{}, draw_hw_vs_{}, draw_fs_{}, draw_fs_opaque_{};
     std::unique_ptr<vk::PipelineCache> pipeline_cache_;
     std::unordered_map<std::uint64_t, VkPipeline> pipelines_;
     std::array<VkSampler, 8> samplers_{}; // (linear<<2)|(clamp_s<<1)|clamp_t
     VkDescriptorPool present_desc_pool_{};
+    VkDescriptorPool hw_ubo_desc_pool_{};
     std::array<FrameSlot, kFrames> frames_{};
     int frame_slot_{0};
     bool use_push_descriptors_{false};
+    VkDeviceSize ubo_align_{256};
+    VkDeviceSize ubo_stride_{1280};
     const bool hw_cull_enabled_{[] {
         const char *e = std::getenv("CARMEN_HW_CULL");
+        return e == nullptr || e[0] != '0';
+    }()};
+    const bool hw_tl_enabled_{[] {
+        const char *e = std::getenv("CARMEN_HW_TL");
         return e == nullptr || e[0] != '0';
     }()};
 
@@ -1118,6 +1199,9 @@ private:
     std::vector<Origin> batch_origins_;
     std::vector<PendingDraw> pending_;
     std::vector<GpuVertex> pending_vertices_;
+    std::vector<gpu::HwVertex> pending_hw_verts_;
+    std::vector<std::uint32_t> pending_hw_indices_;
+    std::vector<gpu::HwUniforms> pending_hw_ubos_;
     std::vector<std::uint32_t> pixels_;
 
     // Widescreen
@@ -1229,8 +1313,12 @@ private:
     FramePacingTotals pacing_totals_;
 
     std::vector<GpuVertex> staging_;
+    std::vector<gpu::HwVertex> interp_hw_verts_;
+    std::vector<std::uint32_t> interp_hw_indices_;
+    std::vector<gpu::HwUniforms> interp_hw_ubos_;
     struct Range {
         std::size_t first{}, count{};
+        std::uint32_t hw_vfirst{}, hw_vcount{}, hw_ifirst{}, hw_icount{}, hw_ubo_idx{};
     };
     std::vector<Range> ranges_;
 };
@@ -1259,13 +1347,26 @@ bool VkBackend::init() {
         }
     }
 
-    // GE descriptor set layout: binding 0 = combined image sampler.
+    // Query minUniformBufferOffsetAlignment for GPU Hardware T&L dynamic UBO ring.
+    ubo_align_ = std::max<VkDeviceSize>(256u, c_.properties.limits.minUniformBufferOffsetAlignment);
+    ubo_stride_ = (sizeof(gpu::HwUniforms) + ubo_align_ - 1u) & ~(ubo_align_ - 1u);
+
+    // GE descriptor set layout: set 0 binding 0 = combined image sampler.
     VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     auto dsl = vk::make<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
     dsl.bindingCount = 1;
     dsl.pBindings = &binding;
     if (use_push_descriptors_) dsl.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     if (!vk::check(api_.vkCreateDescriptorSetLayout(dev_, &dsl, nullptr, &draw_set_layout_), "vkCreateDescriptorSetLayout (GE)")) {
+        return false;
+    }
+
+    // GPU Hardware T&L dynamic UBO set layout: set 1 binding 0 = UNIFORM_BUFFER_DYNAMIC (vertex stage).
+    VkDescriptorSetLayoutBinding ubo_binding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    auto ubo_dsl = vk::make<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+    ubo_dsl.bindingCount = 1;
+    ubo_dsl.pBindings = &ubo_binding;
+    if (!vk::check(api_.vkCreateDescriptorSetLayout(dev_, &ubo_dsl, nullptr, &hw_ubo_set_layout_), "vkCreateDescriptorSetLayout (HW UBO)")) {
         return false;
     }
 
@@ -1279,6 +1380,16 @@ bool VkBackend::init() {
         return false;
     }
 
+    VkDescriptorSetLayout hw_set_layouts[2] = {draw_set_layout_, hw_ubo_set_layout_};
+    auto hw_pli = vk::make<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    hw_pli.setLayoutCount = 2;
+    hw_pli.pSetLayouts = hw_set_layouts;
+    hw_pli.pushConstantRangeCount = 1;
+    hw_pli.pPushConstantRanges = &pcr;
+    if (!vk::check(api_.vkCreatePipelineLayout(dev_, &hw_pli, nullptr, &hw_pipeline_layout_), "vkCreatePipelineLayout (HW T&L)")) {
+        return false;
+    }
+
     const auto make_module = [&](const std::uint32_t *code, std::size_t bytes, VkShaderModule &out) {
         auto mi = vk::make<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
         mi.codeSize = bytes;
@@ -1286,6 +1397,7 @@ bool VkBackend::init() {
         return vk::check(api_.vkCreateShaderModule(dev_, &mi, nullptr, &out), "vkCreateShaderModule (GE)");
     };
     if (!make_module(kDrawVertSpirv, sizeof kDrawVertSpirv, draw_vs_) ||
+        !make_module(kDrawHwVertSpirv, sizeof kDrawHwVertSpirv, draw_hw_vs_) ||
         !make_module(kDrawFragSpirv, sizeof kDrawFragSpirv, draw_fs_) ||
         !make_module(kDrawOpaqueFragSpirv, sizeof kDrawOpaqueFragSpirv, draw_fs_opaque_)) {
         return false;
@@ -1343,7 +1455,17 @@ bool VkBackend::init() {
         return false;
     }
 
-    // 3 frames in flight: command pool/buffer, fence, acquire semaphore, 16 MB upload ring, presenter sets.
+    // Descriptor pool for per-frame GPU Hardware T&L dynamic UBO sets (bound once per frame slot).
+    VkDescriptorPoolSize usize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, static_cast<std::uint32_t>(kFrames)};
+    auto udp = vk::make<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+    udp.maxSets = static_cast<std::uint32_t>(kFrames);
+    udp.poolSizeCount = 1;
+    udp.pPoolSizes = &usize;
+    if (!vk::check(api_.vkCreateDescriptorPool(dev_, &udp, nullptr, &hw_ubo_desc_pool_), "vkCreateDescriptorPool (HW UBO)")) {
+        return false;
+    }
+
+    // 3 frames in flight: command pool/buffer, fence, acquire semaphore, 16 MB upload ring, presenter & HW UBO sets.
     for (int i = 0; i < kFrames; ++i) {
         FrameSlot &f = frames_[static_cast<std::size_t>(i)];
         auto cp = vk::make<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -1364,7 +1486,10 @@ bool VkBackend::init() {
         auto si = vk::make<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
         if (!vk::check(api_.vkCreateSemaphore(dev_, &si, nullptr, &f.acquire), "vkCreateSemaphore (GE)")) return false;
 
-        if (!create_buffer(f.upload, kUploadSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)) {
+        if (!create_buffer(f.upload, kUploadSize,
+                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           true)) {
             return false;
         }
 
@@ -1377,6 +1502,20 @@ bool VkBackend::init() {
         if (!vk::check(api_.vkAllocateDescriptorSets(dev_, &ds_ai, sets), "vkAllocateDescriptorSets (present)")) return false;
         f.present_set = sets[0];
         f.overlay_set = sets[1];
+
+        auto ubo_ai = vk::make<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        ubo_ai.descriptorPool = hw_ubo_desc_pool_;
+        ubo_ai.descriptorSetCount = 1;
+        ubo_ai.pSetLayouts = &hw_ubo_set_layout_;
+        if (!vk::check(api_.vkAllocateDescriptorSets(dev_, &ubo_ai, &f.hw_ubo_set), "vkAllocateDescriptorSets (HW UBO)")) return false;
+        VkDescriptorBufferInfo bi{f.upload.buf, 0, sizeof(gpu::HwUniforms)};
+        auto uw = vk::make<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        uw.dstSet = f.hw_ubo_set;
+        uw.dstBinding = 0;
+        uw.descriptorCount = 1;
+        uw.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        uw.pBufferInfo = &bi;
+        api_.vkUpdateDescriptorSets(dev_, 1, &uw, 0, nullptr);
     }
 
     // 1x1 opaque white fallback texture for untextured draws.
@@ -1405,9 +1544,10 @@ bool VkBackend::init() {
 
     std::fprintf(stderr,
                  "[carmenPSP/vulkan] GE backend ready: scale %dx, target %d fps, depth %s, pushDescriptors=%d, "
-                 "EarlyZ-FP16=1, hwCull=%d, texBudget=%llu MB\n",
+                 "EarlyZ-FP16=1, hwCull=%d, hwTL=%d (uboStride=%llu), texBudget=%llu MB\n",
                  scale_, factor_ * 30, c_.depth_format == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-                 use_push_descriptors_ ? 1 : 0, hw_cull_enabled_ ? 1 : 0,
+                 use_push_descriptors_ ? 1 : 0, hw_cull_enabled_ ? 1 : 0, hw_tl_enabled_ ? 1 : 0,
+                 static_cast<unsigned long long>(ubo_stride_),
                  static_cast<unsigned long long>(texture_budget_bytes_ >> 20));
     return true;
 }
@@ -1439,13 +1579,17 @@ void VkBackend::shutdown() {
         if (f.cmd_pool != VK_NULL_HANDLE) api_.vkDestroyCommandPool(dev_, f.cmd_pool, nullptr);
     }
     if (present_desc_pool_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorPool(dev_, present_desc_pool_, nullptr);
+    if (hw_ubo_desc_pool_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorPool(dev_, hw_ubo_desc_pool_, nullptr);
     for (auto &[k, p] : pipelines_) api_.vkDestroyPipeline(dev_, p, nullptr);
     pipelines_.clear();
     pipeline_cache_.reset();
     if (draw_vs_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_vs_, nullptr);
+    if (draw_hw_vs_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_hw_vs_, nullptr);
     if (draw_fs_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_fs_, nullptr);
     if (draw_fs_opaque_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_fs_opaque_, nullptr);
+    if (hw_pipeline_layout_ != VK_NULL_HANDLE) api_.vkDestroyPipelineLayout(dev_, hw_pipeline_layout_, nullptr);
     if (draw_pipeline_layout_ != VK_NULL_HANDLE) api_.vkDestroyPipelineLayout(dev_, draw_pipeline_layout_, nullptr);
+    if (hw_ubo_set_layout_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorSetLayout(dev_, hw_ubo_set_layout_, nullptr);
     if (draw_set_layout_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorSetLayout(dev_, draw_set_layout_, nullptr);
     if (ge_render_pass_ != VK_NULL_HANDLE) api_.vkDestroyRenderPass(dev_, ge_render_pass_, nullptr);
     for (VkSampler s : samplers_) {
@@ -1956,24 +2100,35 @@ VkPipeline VkBackend::get_pipeline(std::uint64_t key) {
     if (const auto it = pipelines_.find(key); it != pipelines_.end()) return it->second;
 
     const bool use_opaque = ((key >> 49u) & 1u) != 0;
+    const bool is_hw = ((key >> 52u) & 1u) != 0;
     VkPipelineShaderStageCreateInfo stages[2]{};
-    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, draw_vs_, "main", nullptr};
+    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,
+                 is_hw ? draw_hw_vs_ : draw_vs_, "main", nullptr};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
                  use_opaque ? draw_fs_opaque_ : draw_fs_, "main", nullptr};
 
-    VkVertexInputBindingDescription vbind{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription vattrs[5] = {
+    VkVertexInputBindingDescription vbind{
+        0, static_cast<std::uint32_t>(is_hw ? sizeof(gpu::HwVertex) : sizeof(GpuVertex)), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vattrs_sw[5] = {
         {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(GpuVertex, x)},
         {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(GpuVertex, u)},
         {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(GpuVertex, color)},
         {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(GpuVertex, spec)},
         {4, 0, VK_FORMAT_R32_SFLOAT, offsetof(GpuVertex, fog)},
     };
+    VkVertexInputAttributeDescription vattrs_hw[6] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gpu::HwVertex, pos)},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gpu::HwVertex, normal)},
+        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(gpu::HwVertex, uv)},
+        {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gpu::HwVertex, color)},
+        {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(gpu::HwVertex, weights0)},
+        {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(gpu::HwVertex, weights1)},
+    };
     auto vi = vk::make<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &vbind;
-    vi.vertexAttributeDescriptionCount = 5;
-    vi.pVertexAttributeDescriptions = vattrs;
+    vi.vertexAttributeDescriptionCount = is_hw ? 6u : 5u;
+    vi.pVertexAttributeDescriptions = is_hw ? vattrs_hw : vattrs_sw;
 
     auto ia = vk::make<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2042,7 +2197,7 @@ VkPipeline VkBackend::get_pipeline(std::uint64_t key) {
     gp.pDepthStencilState = &ds;
     gp.pColorBlendState = &cb_state;
     gp.pDynamicState = &dyn;
-    gp.layout = draw_pipeline_layout_;
+    gp.layout = is_hw ? hw_pipeline_layout_ : draw_pipeline_layout_;
     gp.renderPass = ge_render_pass_;
 
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -2052,7 +2207,7 @@ VkPipeline VkBackend::get_pipeline(std::uint64_t key) {
     return pipe;
 }
 
-void VkBackend::bind_draw_texture(VkCommandBuffer cmd, VkImg &img, int sampler_idx) {
+void VkBackend::bind_draw_texture(VkCommandBuffer cmd, VkImg &img, int sampler_idx, VkPipelineLayout layout) {
     VkDescriptorImageInfo di{samplers_[static_cast<std::size_t>(sampler_idx & 7)], img.view,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     if (use_push_descriptors_) {
@@ -2061,7 +2216,7 @@ void VkBackend::bind_draw_texture(VkCommandBuffer cmd, VkImg &img, int sampler_i
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w.pImageInfo = &di;
-        api_.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline_layout_, 0, 1, &w);
+        api_.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &w);
         return;
     }
 
@@ -2108,7 +2263,7 @@ void VkBackend::bind_draw_texture(VkCommandBuffer cmd, VkImg &img, int sampler_i
         api_.vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
         f.draw_sets.emplace(cache_key, set);
     }
-    api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline_layout_, 0, 1, &set, 0, nullptr);
+    api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
 }
 
 // ---------------------------------------------------------------- render targets & textures
@@ -2438,7 +2593,14 @@ void VkBackend::draw_batch() {
             tape_.clear();
             touched_.insert(~0u);
         }
-        tape_.push_back({setup_, batch_, batch_origins_, raw_batch_, raw_runs_, raw_complete_});
+        TapeEntry te{};
+        te.setup = setup_;
+        te.vertices = batch_;
+        te.origins = batch_origins_;
+        te.raw = raw_batch_;
+        te.runs = raw_runs_;
+        te.raw_complete = raw_complete_;
+        tape_.push_back(std::move(te));
     }
 
     if (!batch_.empty()) {
@@ -2497,7 +2659,7 @@ void VkBackend::emit_draw(VkCommandBuffer cmd, const DrawSetup &setup, RenderTar
     if (pipe == VK_NULL_HANDLE) return;
 
     api_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    bind_draw_texture(cmd, *tex_img, sampler_idx);
+    bind_draw_texture(cmd, *tex_img, sampler_idx, draw_pipeline_layout_);
 
     const VkViewport vp{0.0f, 0.0f, static_cast<float>(rt.color.w), static_cast<float>(rt.color.h), 0.0f, 1.0f};
     api_.vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -2559,24 +2721,171 @@ void VkBackend::emit_draw(VkCommandBuffer cmd, const DrawSetup &setup, RenderTar
     api_.vkCmdDraw(cmd, count, 1, first, 0);
 }
 
+void VkBackend::emit_hw_draw(VkCommandBuffer cmd, const DrawSetup &setup, RenderTarget &rt, VkBuffer vb,
+                             VkDeviceSize vb_off, std::uint32_t vfirst, std::uint32_t vcount, VkBuffer ib,
+                             VkDeviceSize ib_off, std::uint32_t ifirst, std::uint32_t icount,
+                             std::uint32_t ubo_dyn_off) {
+    const auto R = [&](std::uint32_t reg) { return key_reg(setup.key, reg); };
+    const bool clear = (R(kClearMode) & 1u) != 0;
+    const bool textured = !clear && (R(kTextureMapEnable) & 1u) != 0;
+
+    VkImg *tex_img = &dummy_white_;
+    int sampler_idx = 3;
+    if (textured) {
+        if (VkImg *found = find_image(setup.texture_id)) tex_img = found;
+        const TextureSampling sampling = resolve_texture_sampling({
+            live_->texture_filter.load(std::memory_order_relaxed),
+            (R(kTexFilter) & 0x100u) != 0,
+            false,
+            false,
+            false,
+            false,
+            0,
+        });
+        const bool cs = (R(kTexWrap) & 1u) != 0;
+        const bool ct = (R(kTexWrap) & 0x100u) != 0;
+        sampler_idx = (sampling.linear ? 4 : 0) | (cs ? 2 : 0) | (ct ? 1 : 0);
+    }
+
+    if (tex_img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        transition(*tex_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+
+    begin_render_pass(rt);
+    cmd = cur().cmd;
+
+    float blend_constants[4];
+    std::uint32_t stencil_ref = 0, stencil_cmp = 0xFFu, stencil_write = 0u;
+    const std::uint64_t pkey =
+        make_pipeline_key(setup, blend_constants, stencil_ref, stencil_cmp, stencil_write) | (1ull << 52u);
+    VkPipeline pipe = get_pipeline(pkey);
+    if (pipe == VK_NULL_HANDLE) return;
+
+    api_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    bind_draw_texture(cmd, *tex_img, sampler_idx, hw_pipeline_layout_);
+    api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hw_pipeline_layout_, 1, 1, &cur().hw_ubo_set, 1,
+                                 &ubo_dyn_off);
+
+    const VkViewport vp{0.0f, 0.0f, static_cast<float>(rt.color.w), static_cast<float>(rt.color.h), 0.0f, 1.0f};
+    api_.vkCmdSetViewport(cmd, 0, 1, &vp);
+
+    const std::uint32_t sx1 = R(kScissor1) & 0x3FFu, sy1 = (R(kScissor1) >> 10u) & 0x3FFu;
+    const std::uint32_t sx2 = R(kScissor2) & 0x3FFu, sy2 = (R(kScissor2) >> 10u) & 0x3FFu;
+    const std::uint32_t x2 = std::min(sx2, rt.width - 1u), y2 = std::min(sy2, rt.height - 1u);
+    VkRect2D sc{{0, 0}, {0, 0}};
+    if (sx1 <= x2 && sy1 <= y2) {
+        const std::int32_t left = std::clamp<std::int32_t>(static_cast<std::int32_t>(sx1) * scale_, 0, static_cast<std::int32_t>(rt.color.w));
+        const std::int32_t top = std::clamp<std::int32_t>(static_cast<std::int32_t>(sy1) * scale_, 0, static_cast<std::int32_t>(rt.color.h));
+        const std::uint32_t sw = std::min<std::uint32_t>((x2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_),
+                                                         rt.color.w - static_cast<std::uint32_t>(left));
+        const std::uint32_t sh = std::min<std::uint32_t>((y2 - sy1 + 1u) * static_cast<std::uint32_t>(scale_),
+                                                         rt.color.h - static_cast<std::uint32_t>(top));
+        sc = {{left, top}, {sw, sh}};
+    }
+    api_.vkCmdSetScissor(cmd, 0, 1, &sc);
+    api_.vkCmdSetBlendConstants(cmd, blend_constants);
+    api_.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_ref);
+    api_.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_cmp);
+    api_.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_write);
+
+    DrawPushConstants pc{};
+    std::copy(setup.uv_xform, setup.uv_xform + 4, pc.uv_xform);
+    unpack_rgb(R(kTexEnvColor), pc.env_clear);
+    pc.env_clear[3] = 0.0f;
+    unpack_rgb(R(kFogColor), pc.fog_enable);
+    pc.fog_enable[3] = ((R(kFogEnable) & 1u) != 0) ? 1.0f : 0.0f;
+    pc.target_zrange[0] = static_cast<float>(rt.width);
+    pc.target_zrange[1] = static_cast<float>(rt.height);
+    const std::uint32_t minz = R(kMinZ) & 0xFFFFu, maxz = R(kMaxZ) & 0xFFFFu;
+    const bool zrange = maxz != 0 && (minz != 0 || maxz != 0xFFFFu);
+    pc.target_zrange[2] = static_cast<float>(minz);
+    pc.target_zrange[3] = static_cast<float>(maxz);
+
+    const std::uint32_t func = R(kTexFunc);
+    pc.flags[0] = (textured ? 1u : 0u) | ((func & 7u) << 1u) | ((func & 0x100u) != 0 ? 16u : 0u) |
+                  ((func & 0x10000u) != 0 ? 32u : 0u);
+    pc.flags[1] = ((R(kAlphaTestEnable) & 1u) != 0) ? R(kAlphaTest) : 1u;
+    pc.flags[2] = zrange ? 1u : 0u;
+    pc.flags[3] = 0u;
+    api_.vkCmdPushConstants(cmd, hw_pipeline_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                            sizeof pc, &pc);
+
+    const VkDeviceSize v_off = vb_off + static_cast<VkDeviceSize>(vfirst) * sizeof(gpu::HwVertex);
+    api_.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &v_off);
+    if (icount > 0u) {
+        const VkDeviceSize i_off = ib_off + static_cast<VkDeviceSize>(ifirst) * sizeof(std::uint32_t);
+        api_.vkCmdBindIndexBuffer(cmd, ib, i_off, VK_INDEX_TYPE_UINT32);
+        api_.vkCmdDrawIndexed(cmd, icount, 1, 0, 0, 0);
+    } else {
+        api_.vkCmdDraw(cmd, vcount, 1, 0, 0);
+    }
+}
+
 void VkBackend::submit_pending() {
     if (pending_.empty()) return;
     const VkDeviceSize vbytes = static_cast<VkDeviceSize>(pending_vertices_.size()) * sizeof(GpuVertex);
-    Alloc a = alloc_upload(vbytes, 16);
-    if (a.cpu == nullptr) {
-        pending_.clear();
-        pending_vertices_.clear();
-        return;
+    const VkDeviceSize hvbytes = static_cast<VkDeviceSize>(pending_hw_verts_.size()) * sizeof(gpu::HwVertex);
+    const VkDeviceSize hibytes = static_cast<VkDeviceSize>(pending_hw_indices_.size()) * sizeof(std::uint32_t);
+    const VkDeviceSize hubytes = static_cast<VkDeviceSize>(pending_hw_ubos_.size()) * ubo_stride_;
+    const VkDeviceSize total_need = vbytes + hvbytes + hibytes + hubytes + ubo_align_ * 4u;
+
+    ensure_recording();
+    if (cur().upload_used + total_need > cur().upload.size) {
+        submit_frame(true, false);
+        ensure_recording();
+        if (total_need > cur().upload.size) {
+            pending_.clear();
+            pending_vertices_.clear();
+            pending_hw_verts_.clear();
+            pending_hw_indices_.clear();
+            pending_hw_ubos_.clear();
+            return;
+        }
     }
-    std::memcpy(a.cpu, pending_vertices_.data(), static_cast<std::size_t>(vbytes));
+
+    Alloc a_v{}, a_hv{}, a_hi{}, a_hu{};
+    if (vbytes > 0) {
+        a_v = alloc_upload(vbytes, 16);
+        if (a_v.cpu != nullptr) std::memcpy(a_v.cpu, pending_vertices_.data(), static_cast<std::size_t>(vbytes));
+    }
+    if (hvbytes > 0) {
+        a_hv = alloc_upload(hvbytes, 16);
+        if (a_hv.cpu != nullptr) std::memcpy(a_hv.cpu, pending_hw_verts_.data(), static_cast<std::size_t>(hvbytes));
+    }
+    if (hibytes > 0) {
+        a_hi = alloc_upload(hibytes, 16);
+        if (a_hi.cpu != nullptr) std::memcpy(a_hi.cpu, pending_hw_indices_.data(), static_cast<std::size_t>(hibytes));
+    }
+    if (hubytes > 0) {
+        a_hu = alloc_upload(hubytes, ubo_align_);
+        if (a_hu.cpu != nullptr) {
+            for (std::size_t i = 0; i < pending_hw_ubos_.size(); ++i) {
+                std::memcpy(a_hu.cpu + static_cast<VkDeviceSize>(i) * ubo_stride_, &pending_hw_ubos_[i],
+                            sizeof(gpu::HwUniforms));
+            }
+        }
+    }
+
     VkCommandBuffer cmd = cb();
     for (const PendingDraw &d : pending_) {
         const auto it = targets_.find(d.setup.target);
         if (it == targets_.end()) continue;
-        emit_draw(cmd, d.setup, it->second, a.buf, a.off, d.first, d.count);
+        if (d.is_hw) {
+            if (a_hv.cpu == nullptr || a_hu.cpu == nullptr) continue;
+            const std::uint32_t ubo_off =
+                static_cast<std::uint32_t>(a_hu.off + static_cast<VkDeviceSize>(d.hw_ubo_idx) * ubo_stride_);
+            emit_hw_draw(cmd, d.setup, it->second, a_hv.buf, a_hv.off, d.hw_vfirst, d.hw_vcount, a_hi.buf, a_hi.off,
+                         d.hw_ifirst, d.hw_icount, ubo_off);
+        } else {
+            if (a_v.cpu == nullptr) continue;
+            emit_draw(cmd, d.setup, it->second, a_v.buf, a_v.off, d.first, d.count);
+        }
     }
     pending_.clear();
     pending_vertices_.clear();
+    pending_hw_verts_.clear();
+    pending_hw_indices_.clear();
+    pending_hw_ubos_.clear();
 }
 
 // ---------------------------------------------------------------- transfers & readback
@@ -3249,6 +3558,10 @@ void VkBackend::prepare_v2(const std::vector<TapeEntry> &now, const std::vector<
     for (std::size_t i = 0; i < now.size(); ++i) {
         const TapeEntry &e = now[i];
         v2_first_chunk_[i] = v2_chunks_.size();
+        if (e.is_hw) {
+            if (e.hw_draw_index < needed.size()) needed[e.hw_draw_index] = 1;
+            continue;
+        }
         if (e.setup.through || !e.raw_complete) continue;
         for (const RawRun &run : e.runs) {
             if (run.draw < needed.size()) needed[run.draw] = 1;
@@ -3559,10 +3872,31 @@ void VkBackend::render_between(const RenderTarget &shown, const std::vector<Tape
 
     ranges_.assign(now.size(), Range{});
     v2_chunk_at_.resize(v2_chunks_.size());
+    interp_hw_verts_.clear();
+    interp_hw_indices_.clear();
+    interp_hw_ubos_.clear();
     std::size_t total = 0;
     for (std::size_t i = 0; i < now.size(); ++i) {
         const TapeEntry &entry = now[i];
         ranges_[i].first = total;
+        if (entry.is_hw) {
+            ranges_[i].hw_vfirst = static_cast<std::uint32_t>(interp_hw_verts_.size());
+            ranges_[i].hw_vcount = static_cast<std::uint32_t>(entry.hw_verts.size());
+            ranges_[i].hw_ifirst = static_cast<std::uint32_t>(interp_hw_indices_.size());
+            ranges_[i].hw_icount = static_cast<std::uint32_t>(entry.hw_indices.size());
+            ranges_[i].hw_ubo_idx = static_cast<std::uint32_t>(interp_hw_ubos_.size());
+            interp_hw_verts_.insert(interp_hw_verts_.end(), entry.hw_verts.begin(), entry.hw_verts.end());
+            if (!entry.hw_indices.empty()) {
+                interp_hw_indices_.insert(interp_hw_indices_.end(), entry.hw_indices.begin(), entry.hw_indices.end());
+            }
+            gpu::HwUniforms ubo = entry.hw_ubo;
+            if (v2 && entry.hw_draw_index < v2_transforms_.size()) {
+                std::memcpy(ubo.clip_from_world, v2_transforms_[entry.hw_draw_index].data(), 64);
+            }
+            interp_hw_ubos_.push_back(ubo);
+            ranges_[i].count = 0;
+            continue;
+        }
         if (v2 && !entry.setup.through && entry.raw_complete) {
             for (std::size_t k = v2_first_chunk_[i]; k < v2_chunks_.size() && v2_chunks_[k].batch == i; ++k) {
                 v2_chunk_at_[k] = total;
@@ -3577,6 +3911,7 @@ void VkBackend::render_between(const RenderTarget &shown, const std::vector<Tape
     crew_.run(now.size(), 8, [&](std::size_t from, std::size_t to) {
         for (std::size_t i = from; i < to; ++i) {
             const TapeEntry &entry = now[i];
+            if (entry.is_hw) continue;
             const std::span<GpuVertex> verts(staging_.data() + ranges_[i].first, ranges_[i].count);
             if (v2 && !entry.setup.through && entry.raw_complete) {
                 for (std::size_t k = v2_first_chunk_[i]; k < v2_chunks_.size() && v2_chunks_[k].batch == i; ++k) {
@@ -3601,16 +3936,54 @@ void VkBackend::render_between(const RenderTarget &shown, const std::vector<Tape
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_calc).count();
     }
 
-    if (!staging_.empty()) {
+    if (!staging_.empty() || !interp_hw_verts_.empty()) {
         const VkDeviceSize vbytes = static_cast<VkDeviceSize>(staging_.size()) * sizeof(GpuVertex);
-        Alloc a = alloc_upload(vbytes, 16);
-        if (a.cpu != nullptr) {
-            std::memcpy(a.cpu, staging_.data(), static_cast<std::size_t>(vbytes));
+        const VkDeviceSize hvbytes = static_cast<VkDeviceSize>(interp_hw_verts_.size()) * sizeof(gpu::HwVertex);
+        const VkDeviceSize hibytes = static_cast<VkDeviceSize>(interp_hw_indices_.size()) * sizeof(std::uint32_t);
+        const VkDeviceSize hubytes = static_cast<VkDeviceSize>(interp_hw_ubos_.size()) * ubo_stride_;
+        const VkDeviceSize total_need = vbytes + hvbytes + hibytes + hubytes + ubo_align_ * 4u;
+
+        ensure_recording();
+        if (cur().upload_used + total_need > cur().upload.size) {
+            submit_frame(true, false);
+            ensure_recording();
+        }
+        if (total_need <= cur().upload.size) {
+            Alloc a_v{}, a_hv{}, a_hi{}, a_hu{};
+            if (vbytes > 0) {
+                a_v = alloc_upload(vbytes, 16);
+                if (a_v.cpu != nullptr) std::memcpy(a_v.cpu, staging_.data(), static_cast<std::size_t>(vbytes));
+            }
+            if (hvbytes > 0) {
+                a_hv = alloc_upload(hvbytes, 16);
+                if (a_hv.cpu != nullptr) std::memcpy(a_hv.cpu, interp_hw_verts_.data(), static_cast<std::size_t>(hvbytes));
+            }
+            if (hibytes > 0) {
+                a_hi = alloc_upload(hibytes, 16);
+                if (a_hi.cpu != nullptr) std::memcpy(a_hi.cpu, interp_hw_indices_.data(), static_cast<std::size_t>(hibytes));
+            }
+            if (hubytes > 0) {
+                a_hu = alloc_upload(hubytes, ubo_align_);
+                if (a_hu.cpu != nullptr) {
+                    for (std::size_t i = 0; i < interp_hw_ubos_.size(); ++i) {
+                        std::memcpy(a_hu.cpu + static_cast<VkDeviceSize>(i) * ubo_stride_, &interp_hw_ubos_[i],
+                                    sizeof(gpu::HwUniforms));
+                    }
+                }
+            }
             VkCommandBuffer cmd = cb();
             for (std::size_t i = 0; i < now.size(); ++i) {
-                if (ranges_[i].count == 0) continue;
-                emit_draw(cmd, now[i].setup, scratch_, a.buf, a.off, static_cast<std::uint32_t>(ranges_[i].first),
-                          static_cast<std::uint32_t>(ranges_[i].count));
+                if (now[i].is_hw) {
+                    if (a_hv.cpu == nullptr || a_hu.cpu == nullptr || ranges_[i].hw_vcount == 0u) continue;
+                    const std::uint32_t ubo_off =
+                        static_cast<std::uint32_t>(a_hu.off + static_cast<VkDeviceSize>(ranges_[i].hw_ubo_idx) * ubo_stride_);
+                    emit_hw_draw(cmd, now[i].setup, scratch_, a_hv.buf, a_hv.off, ranges_[i].hw_vfirst,
+                                 ranges_[i].hw_vcount, a_hi.buf, a_hi.off, ranges_[i].hw_ifirst, ranges_[i].hw_icount,
+                                 ubo_off);
+                } else if (ranges_[i].count > 0 && a_v.cpu != nullptr) {
+                    emit_draw(cmd, now[i].setup, scratch_, a_v.buf, a_v.off, static_cast<std::uint32_t>(ranges_[i].first),
+                              static_cast<std::uint32_t>(ranges_[i].count));
+                }
             }
         }
     }

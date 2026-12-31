@@ -214,6 +214,9 @@ private:
     std::vector<Vertex> verts_; // draw_primitive's vertices, kept between draws so that a draw allocates nothing
     std::vector<Vertex> screen_verts_;
     std::vector<std::uint8_t> screen_flags_;
+    std::vector<HwVertex> hw_verts_;
+    std::vector<std::uint32_t> hw_indices_;
+    std::vector<std::uint32_t> hw_raw_idx_;
     bool bbox_visible_{true};
     Stats stats_;
 };

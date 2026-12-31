@@ -23,7 +23,7 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE.parent / "vk_shaders.inc"
-SHADERS = ["present.vert", "present.frag", "draw.vert", "draw.frag", "draw_opaque.frag"]
+SHADERS = ["present.vert", "present.frag", "draw.vert", "draw_hw.vert", "draw.frag", "draw_opaque.frag"]
 
 
 def identifier(name: str) -> str:
