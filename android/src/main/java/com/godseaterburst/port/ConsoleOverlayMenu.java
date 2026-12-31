@@ -97,13 +97,13 @@ public class ConsoleOverlayMenu extends FrameLayout {
             header.setGravity(Gravity.CENTER_VERTICAL);
 
             View accentBar = new View(ctx);
-            accentBar.setBackgroundColor(0xFFDC2626);
+            accentBar.setBackgroundColor(BuildConfig.IS_DISSIDIA ? 0xFF38BDF8 : 0xFFDC2626);
             LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(dp(3), dp(18));
             barLp.rightMargin = dp(10);
             header.addView(accentBar, barLp);
 
             TextView title = new TextView(ctx);
-            title.setText("GODS EATER");
+            title.setText(BuildConfig.IS_DISSIDIA ? "DISSIDIA" : "GODS EATER");
             title.setTextSize(14);
             title.setLetterSpacing(0.08f);
             title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
@@ -111,11 +111,11 @@ public class ConsoleOverlayMenu extends FrameLayout {
             header.addView(title);
 
             TextView subtitle = new TextView(ctx);
-            subtitle.setText("  BURST");
+            subtitle.setText(BuildConfig.IS_DISSIDIA ? "  FINAL FANTASY" : "  BURST");
             subtitle.setTextSize(14);
             subtitle.setLetterSpacing(0.08f);
             subtitle.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-            subtitle.setTextColor(0xFFEF4444);
+            subtitle.setTextColor(BuildConfig.IS_DISSIDIA ? 0xFF60A5FA : 0xFFEF4444);
             header.addView(subtitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView closeBtn = new TextView(ctx);
@@ -345,7 +345,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
             });
             String nowPlaying = (musicPlayer != null)
                     ? musicPlayer.getNowPlayingLabel()
-                    : "Drop MP3/OGG/WAV in /GEB/music/";
+                    : ("Drop MP3/OGG/WAV in " + BuildConfig.PROJECT_DIR + "/music/");
             addInfoRow("Now Playing", nowPlaying);
             addInfoRow("Music Folder", ProjectStorage.musicDir(getContext()).getAbsolutePath());
 
@@ -397,7 +397,9 @@ public class ConsoleOverlayMenu extends FrameLayout {
 
         } else if (currentTab == TAB_ABOUT) {
             addInfoRow("Port & Credit", "carmenestar");
-            addInfoRow("Game", "Gods Eater Burst (PSP ULUS10563)");
+            addInfoRow("Game", BuildConfig.IS_DISSIDIA
+                    ? "Dissidia: Final Fantasy (PSP ULUS10437)"
+                    : "Gods Eater Burst (PSP ULUS10563)");
             addInfoRow("Recompiler Base", "MHForever / PSPRecomp (Allegrex MIPS)");
             addInfoRow("Graphics & Audio", "Vulkan 1.1 \u00B7 SDL3 \u00B7 FFmpeg");
             addInfoRow("Target", "Android ARM64-v8a (Native)");
@@ -421,7 +423,7 @@ public class ConsoleOverlayMenu extends FrameLayout {
         } catch (UnsatisfiedLinkError ignored) {
         }
         File f = ProjectStorage.logFile(getContext());
-        if (!f.exists()) return "No log written yet. Launch the game to create geb.log in /storage/emulated/0/GEB/.";
+        if (!f.exists()) return "No log written yet. Launch the game to create " + BuildConfig.LOG_FILE + " in " + BuildConfig.PROJECT_DIR + "/.";
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             long len = raf.length();
             long start = Math.max(0, len - 2400);

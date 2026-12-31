@@ -8,8 +8,11 @@ android {
     namespace "com.godseaterburst.port"
     compileSdk 34
 
+    buildFeatures {
+        buildConfig true
+    }
+
     defaultConfig {
-        applicationId "com.carmenpsp.geb"
         minSdk 26
         targetSdk 34
         versionCode project.hasProperty("versionCode") ? project.property("versionCode").toInteger() : 1
@@ -17,6 +20,28 @@ android {
 
         ndk {
             abiFilters "arm64-v8a"
+        }
+    }
+
+    flavorDimensions += "game"
+    productFlavors {
+        geb {
+            dimension "game"
+            applicationId "com.carmenpsp.geb"
+            buildConfigField "boolean", "IS_DISSIDIA", "false"
+            buildConfigField "String", "NATIVE_LIB", "\"godseaterburst\""
+            buildConfigField "String", "GAME_TITLE", "\"Gods Eater Burst\""
+            buildConfigField "String", "PROJECT_DIR", "\"/storage/emulated/0/GEB\""
+            buildConfigField "String", "LOG_FILE", "\"geb.log\""
+        }
+        dissidia {
+            dimension "game"
+            applicationId "com.carmenpsp.dissidia"
+            buildConfigField "boolean", "IS_DISSIDIA", "true"
+            buildConfigField "String", "NATIVE_LIB", "\"dissidiaff\""
+            buildConfigField "String", "GAME_TITLE", "\"Dissidia: Final Fantasy\""
+            buildConfigField "String", "PROJECT_DIR", "\"/storage/emulated/0/Dissidia\""
+            buildConfigField "String", "LOG_FILE", "\"dissidia.log\""
         }
     }
 

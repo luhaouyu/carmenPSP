@@ -15,7 +15,7 @@ import java.util.Locale;
  * Manages internal storage under /storage/emulated/0/GEB/ so ISO, logs, saves, music, and configs live together.
  */
 public final class ProjectStorage {
-    public static final String DEFAULT_PROJECT_DIR = "/storage/emulated/0/GEB";
+    public static final String DEFAULT_PROJECT_DIR = BuildConfig.PROJECT_DIR;
 
     private ProjectStorage() {}
 
@@ -65,15 +65,15 @@ public final class ProjectStorage {
     }
 
     public static File logFile(Context ctx) {
-        return new File(projectDir(ctx), "geb.log");
+        return new File(projectDir(ctx), BuildConfig.LOG_FILE);
     }
 
     public static File layoutFile(Context ctx) {
         return new File(new File(projectDir(ctx), "config"), "layout.json");
     }
 
-    public static File findIsoInProjectFolder(Context ctx) {
-        File dir = projectDir(ctx);
+    private static File scanFolderForIso(File dir) {
+        if (dir == null || !dir.isDirectory()) return null;
         File[] files = dir.listFiles();
         if (files == null) return null;
         File fallback = null;
@@ -81,10 +81,33 @@ public final class ProjectStorage {
             if (!f.isFile()) continue;
             String low = f.getName().toLowerCase(Locale.ROOT);
             if (!low.endsWith(".iso")) continue;
-            if (low.contains("god") || low.contains("eater") || low.contains("geb")) return f;
+            if (BuildConfig.IS_DISSIDIA) {
+                if (low.contains("dissidia") || low.contains("final fantasy") || low.contains("ulus10437")) return f;
+            } else {
+                if (low.contains("god") || low.contains("eater") || low.contains("geb")) return f;
+            }
             if (fallback == null) fallback = f;
         }
         return fallback;
+    }
+
+    public static File findIsoInProjectFolder(Context ctx) {
+        File found = scanFolderForIso(projectDir(ctx));
+        if (found != null) return found;
+        if (BuildConfig.IS_DISSIDIA) {
+            File gebDir = new File("/storage/emulated/0/GEB");
+            File[] files = gebDir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (!f.isFile()) continue;
+                    String low = f.getName().toLowerCase(Locale.ROOT);
+                    if (low.endsWith(".iso") && (low.contains("dissidia") || low.contains("final fantasy") || low.contains("ulus10437"))) {
+                        return f;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     public static boolean hasUsableIso(Context ctx) {

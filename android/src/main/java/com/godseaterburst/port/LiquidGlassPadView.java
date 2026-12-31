@@ -95,6 +95,12 @@ public class LiquidGlassPadView extends View {
     private SettingsStore settings;
     private final HostCallbacks callbacks;
     private final IwakButtonAtlas iwakAtlas = new IwakButtonAtlas();
+    private final DissidiaIconAtlas dissidiaAtlas = new DissidiaIconAtlas();
+
+    // Dissidia FF: direct right-screen empty-space touch drag -> virtual D-Pad camera rotation!
+    private int camDragPointer = -1;
+    private float camAnchorX = 0f, camAnchorY = 0f;
+    private int camDragDpadMask = 0;
 
     // Left Analog Stick (LS) — ergonomic lower-left position matching PS4/Dolphin minimalist reference
     private float stickDefX = 0.215f, stickDefY = 0.740f, stickDefR = 0.132f;
@@ -138,14 +144,54 @@ public class LiquidGlassPadView extends View {
 
         buildDefaultControls();
         loadLayout();
-        iwakAtlas.ensureIconsLoaded(ctx);
-        if (settings != null && settings.buttonStyle == SettingsStore.STYLE_IWAK) {
-            iwakAtlas.ensureLoaded(ctx);
+        if (BuildConfig.IS_DISSIDIA) {
+            dissidiaAtlas.ensureLoaded(ctx);
+        } else {
+            iwakAtlas.ensureIconsLoaded(ctx);
+            if (settings != null && settings.buttonStyle == SettingsStore.STYLE_IWAK) {
+                iwakAtlas.ensureLoaded(ctx);
+            }
         }
     }
 
     private void buildDefaultControls() {
         controls.clear();
+
+        if (BuildConfig.IS_DISSIDIA) {
+            // Ultra-comfortable Dissidia: Final Fantasy Action-RPG touchscreen layout:
+            //  - Right-thumb ergonomic fan arc: big Brave (○), HP Atk (□), Jump (✕), Quickmove/Dash (△)
+            //  - Thumb-reachable Guard/Dodge (R) beside Brave/HP + top-right R shoulder
+            //  - 1-Tap crystal EX Mode/Burst (R+□) and 1-Tap Summon (R+○) macros
+            //  - Top-left Lock-On / Camera Center (L) + right-half empty-space touch drag rotates camera (D-Pad)!
+            stickDefX = 0.165f; stickDefY = 0.725f; stickDefR = 0.138f;
+            stickFx = stickDefX; stickFy = stickDefY; stickFr = stickDefR;
+            dpadDefX = 0.108f; dpadDefY = 0.405f; dpadDefR = 0.105f;
+            dpadFx = dpadDefX; dpadFy = dpadDefY; dpadFr = dpadDefR;
+
+            controls.add(new Control("LOCK", "L", DissidiaIconAtlas.D_LOCK, LiquidGlassTheme.PS_NONE, "Lock", 1, AN_LT, 0,
+                    0.075f, 0.155f, 0.062f, false, true, false, false));
+            controls.add(new Control("RT", "R", LiquidGlassTheme.ICON_NONE, LiquidGlassTheme.PS_NONE, "Guard", 0, AN_RT, 0,
+                    0.928f, 0.128f, 0.048f, true, true, true, false));
+
+            // Right-thumb primary Action-RPG arc
+            controls.add(new Control("B", "\u25CB", DissidiaIconAtlas.D_BRAVE, LiquidGlassTheme.PS_NONE, "Brave", 2, AN_B, 0,
+                    0.872f, 0.710f, 0.084f, false, false, true, false));
+            controls.add(new Control("X", "\u25A1", DissidiaIconAtlas.D_HP, LiquidGlassTheme.PS_NONE, "HP", 0, AN_X, 0,
+                    0.766f, 0.650f, 0.075f, false, false, true, false));
+            controls.add(new Control("A", "\u2715", DissidiaIconAtlas.D_JUMP, LiquidGlassTheme.PS_NONE, "Jump", 2, AN_A, 0,
+                    0.822f, 0.865f, 0.068f, false, false, true, false));
+            controls.add(new Control("Y", "\u25B3", DissidiaIconAtlas.D_DASH, LiquidGlassTheme.PS_NONE, "Dash", 0, AN_Y, 0,
+                    0.916f, 0.535f, 0.070f, false, false, true, false));
+
+            // Ergonomic right-thumb Guard/Dodge (R), 1-Tap EX Burst (R+□), and 1-Tap Summon (R+○)
+            controls.add(new Control("GUARD", "R", DissidiaIconAtlas.D_GUARD, LiquidGlassTheme.PS_NONE, "Guard", 2, AN_RT, 0,
+                    0.678f, 0.768f, 0.064f, false, false, true, false));
+            controls.add(new Control("EX", "EX", DissidiaIconAtlas.D_EX, LiquidGlassTheme.PS_NONE, "EX", 0, AN_RT | AN_X, 0,
+                    0.824f, 0.410f, 0.062f, false, false, true, false));
+            controls.add(new Control("SUMMON", "SMN", DissidiaIconAtlas.D_SUMMON, LiquidGlassTheme.PS_NONE, "Summon", -1, AN_RT | AN_B, 0,
+                    0.718f, 0.478f, 0.056f, false, false, true, false));
+            return;
+        }
 
         // Top-Left & Top-Right PSP Shoulder Buttons (L / R)
         controls.add(new Control("LT", "L", LiquidGlassTheme.ICON_NONE, LiquidGlassTheme.PS_NONE, "", 0, AN_LT, 0,
@@ -421,14 +467,25 @@ public class LiquidGlassPadView extends View {
         if (showStick() && stickPointer == -1) {
             float sx = stickFx * getWidth(), sy = stickFy * getHeight();
             float r = stickFr * getHeight();
-            boolean inZone = settings.floatingStick ? (x < getWidth() * 0.42f)
-                                                    : (Math.hypot(x - sx, y - sy) <= r * 1.35f);
+            boolean inZone = (BuildConfig.IS_DISSIDIA || settings.floatingStick)
+                    ? (x < getWidth() * 0.44f)
+                    : (Math.hypot(x - sx, y - sy) <= r * 1.35f);
             if (inZone) {
                 stickPointer = pid;
-                stickWellX = settings.floatingStick ? x : sx;
-                stickWellY = settings.floatingStick ? y : sy;
+                boolean floating = BuildConfig.IS_DISSIDIA || settings.floatingStick;
+                stickWellX = floating ? x : sx;
+                stickWellY = floating ? y : sy;
                 updateStickTilt(x, y);
+                return;
             }
+        }
+
+        // Dissidia FF: touch-drag any empty space on right half to rotate arena camera smoothly via D-Pad!
+        if (BuildConfig.IS_DISSIDIA && camDragPointer == -1 && x >= getWidth() * 0.44f) {
+            camDragPointer = pid;
+            camAnchorX = x;
+            camAnchorY = y;
+            camDragDpadMask = 0;
         }
     }
 
@@ -439,6 +496,14 @@ public class LiquidGlassPadView extends View {
             updateRightStickTilt(x, y);
         } else if (pid == dpadPointer) {
             updateDpadMask(x - dpadFx * getWidth(), y - dpadFy * getHeight());
+        } else if (pid == camDragPointer) {
+            float deadzone = Math.max(18f, getHeight() * 0.032f);
+            float dx = x - camAnchorX;
+            float dy = y - camAnchorY;
+            int m = 0;
+            if (Math.abs(dx) > deadzone) m |= (dx > 0f ? DPAD_RIGHT : DPAD_LEFT);
+            if (Math.abs(dy) > deadzone * 1.25f) m |= (dy > 0f ? DPAD_DOWN : DPAD_UP);
+            camDragDpadMask = m;
         }
     }
 
@@ -462,6 +527,10 @@ public class LiquidGlassPadView extends View {
             dpadPointer = -1;
             dpadDirMask = 0;
         }
+        if (pid == camDragPointer) {
+            camDragPointer = -1;
+            camDragDpadMask = 0;
+        }
     }
 
     public void releaseAllInputs() {
@@ -476,6 +545,8 @@ public class LiquidGlassPadView extends View {
         rstickTiltX = rstickTiltY = 0f;
         dpadPointer = -1;
         dpadDirMask = 0;
+        camDragPointer = -1;
+        camDragDpadMask = 0;
         pushToNative();
     }
 
@@ -526,7 +597,7 @@ public class LiquidGlassPadView extends View {
     }
 
     private void pushToNative() {
-        int buttons = dpadDirMask
+        int buttons = dpadDirMask | camDragDpadMask
                 | (startHalfPointer != -1 ? BTN_START : 0)
                 | (backHalfPointer != -1 ? BTN_BACK : 0);
         int analog = 0;
@@ -642,6 +713,12 @@ public class LiquidGlassPadView extends View {
                     LiquidGlassTheme.drawMinimalShoulderPill(c, rect, k.badge, hint,
                             k.isTrigger, k.isRightSide, pressed, sel, opacity);
                 }
+            } else if (DissidiaIconAtlas.isDissidiaIcon(k.iconType)) {
+                dissidiaAtlas.ensureLoaded(getContext());
+                float r = rect.width() * 0.5f * (pressed ? 0.93f : 1.0f);
+                dissidiaAtlas.drawButton(c, rect.centerX(), rect.centerY(), r,
+                        k.iconType, settings.showButtonHints ? k.hint : null, k.hintSide,
+                        pressed, sel, opacity);
             } else {
                 if (useIwak) {
                     iwakAtlas.drawFaceButton(c, rect.centerX(), rect.centerY(), rect.width() * 0.5f,

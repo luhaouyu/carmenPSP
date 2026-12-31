@@ -46,13 +46,13 @@ public class GameActivity extends SDLActivity {
 
     @Override
     protected String[] getLibraries() {
-        // SDL3 is linked statically inside libgodseaterburst.so (cmake/game_program.cmake)
-        return new String[] {"godseaterburst"};
+        // SDL3 is linked statically inside the native game library (cmake/game_program.cmake)
+        return new String[] {BuildConfig.NATIVE_LIB};
     }
 
     @Override
     protected String getMainSharedObject() {
-        return getContext().getApplicationInfo().nativeLibraryDir + "/libgodseaterburst.so";
+        return getContext().getApplicationInfo().nativeLibraryDir + "/lib" + BuildConfig.NATIVE_LIB + ".so";
     }
 
     @Override
@@ -120,19 +120,20 @@ public class GameActivity extends SDLActivity {
 
     private void showSetupDialog(boolean missingAccess, boolean missingFolder) {
         String path = ProjectStorage.DEFAULT_PROJECT_DIR + "/";
+        String isoName = BuildConfig.IS_DISSIDIA ? "Dissidia - Final Fantasy.iso" : "Gods Eater Burst.iso";
         String message;
         if (missingAccess) {
             message = "Izin akses penyimpanan (All files access) belum diberikan.\n\n"
                     + "1. Tekan BERIKAN IZIN lalu aktifkan akses penyimpanan.\n"
-                    + "2. Letakkan file \"Gods Eater Burst.iso\" di:\n" + path + "\n"
+                    + "2. Letakkan file \"" + isoName + "\" di:\n" + path + "\n"
                     + "3. Buka ulang aplikasi.";
         } else {
             message = (missingFolder ? "Folder game belum ada.\n\n" : "File ISO belum ditemukan.\n\n")
-                    + "Letakkan file \"Gods Eater Burst.iso\" di:\n" + path + "\n\n"
+                    + "Letakkan file \"" + isoName + "\" di:\n" + path + "\n\n"
                     + "Lalu buka ulang aplikasi.";
         }
         AlertDialog.Builder b = new AlertDialog.Builder(this)
-                .setTitle("Gods Eater Burst \u2014 Instruksi ISO")
+                .setTitle(BuildConfig.GAME_TITLE + " \u2014 Instruksi ISO")
                 .setMessage(message)
                 .setCancelable(false)
                 .setNeutralButton("KELUAR", (dialog, which) -> finish());

@@ -76,9 +76,9 @@ jobs:
       - name: Build Release APK (Gradle)
         run: |
           chmod +x gradlew
-          ./gradlew :android:assembleRelease -PgebStage="$PWD/build/stage" --no-daemon --console=plain
+          ./gradlew :android:assembleGebRelease -PgebStage="$PWD/build/stage" --no-daemon --console=plain
           mkdir -p dist
-          APK=$(find android/build/outputs/apk/release -name '*.apk' | head -n 1)
+          APK=$(find android/build/outputs/apk/geb/release -name '*.apk' | head -n 1)
           cp "$APK" dist/carmenPSP-GodsEaterBurst-arm64-v8a.apk
           ls -lh dist/
 

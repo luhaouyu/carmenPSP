@@ -186,7 +186,7 @@ public final class CustomMusicPlayer {
 
     public synchronized String getNowPlayingLabel() {
         if (tracks.isEmpty()) {
-            return "Empty (drop MP3/OGG/WAV in /GEB/music/)";
+            return "Empty (drop MP3/OGG/WAV in " + BuildConfig.PROJECT_DIR + "/music/)";
         }
         if (!enabled) {
             return tracks.size() + (tracks.size() == 1 ? " track ready (OFF)" : " tracks ready (OFF)");
