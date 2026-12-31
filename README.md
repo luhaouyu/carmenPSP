@@ -2,7 +2,9 @@
 
 **carmenPSP** is a mobile-first, reusable **PSP (PlayStation Portable) static recompilation base & Vulkan 1.1 GE runtime** for building unofficial native **Android (ARM64-v8a)** and **PC (Windows x64)** ports of PSP games. Game code is statically recompiled ahead of time from MIPS Allegrex + VFPU ELF/PRX binaries into freestanding C++20, Sony PSP SDK syscalls and libraries run via native host HLE, 3D graphics run on **Vulkan 1.1 Hardware T&L** (OpenGL ES fallback), and audio/input run through **SDL3**.
 
-Current working title in this repository: **Gods Eater Burst (PSP, USA `ULUS10563`)** — **15,349 native ARM64 AOT functions** across `EBOOT.BIN` (**99.1%**, 10,793 entries / 559,227 instructions) **plus** hot-swapped native AOT PRX overlays for `god_g999_Base` (**97.8%**, 3,409 entries) and `god_g000_Field` (**99.6%**, 1,147 entries).
+Current working titles powered by **carmenPSP**:
+- **Gods Eater Burst (PSP, USA `ULUS10563`)** — **15,349 native ARM64 AOT functions** across `EBOOT.BIN` (**99.1%**, 10,793 entries / 559,227 instructions) **plus** hot-swapped native AOT PRX overlays for `god_g999_Base` (**97.8%**, 3,409 entries) and `god_g000_Field` (**99.6%**, 1,147 entries) — locked **59–60 FPS** on Mali-G57 MC2.
+- **Dissidia: Final Fantasy (PSP, USA `ULUS10437`)** ([DissidiaFF-Android](https://github.com/luhaouyu/DissidiaFF-Android)) — **17,477 native ARM64 AOT functions** (`1,012,349` instructions, **100% lowered / `0` unlowered VFPU**, native 60 FPS battle target, Genshin-style white glass HUD + right-screen touch-swipe camera).
 
 > **No game data or ISO is included.** Place your own legally dumped `Gods Eater Burst.iso` in `/storage/emulated/0/GEB/`. The runtime reads and decrypts `EBOOT.BIN` and dynamic PRX modules directly in RAM.
 
