@@ -302,7 +302,11 @@ public class ConsoleOverlayMenu extends FrameLayout {
                 settings.stickMode = (settings.stickMode + (dir == 0 ? 1 : dir) + stickModes.length) % stickModes.length;
             });
             addToggleRow("Floating Left Stick", () -> settings.floatingStick, v -> settings.floatingStick = v);
-            addToggleRow("Right Stick (Camera D-Pad)", () -> settings.showRightStick, v -> settings.showRightStick = v);
+            if (BuildConfig.IS_DISSIDIA) {
+                addInfoRow("Camera Control", "Right-Screen Touch Swipe");
+            } else {
+                addToggleRow("Right Stick (Camera D-Pad)", () -> settings.showRightStick, v -> settings.showRightStick = v);
+            }
             addToggleRow("Show Action Labels", () -> settings.showButtonHints, v -> settings.showButtonHints = v);
 
             addOptionRow("Overlay Opacity", () -> settings.buttonOpacity + "%", dir -> {

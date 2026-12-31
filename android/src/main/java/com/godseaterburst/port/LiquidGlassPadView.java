@@ -97,10 +97,20 @@ public class LiquidGlassPadView extends View {
     private final IwakButtonAtlas iwakAtlas = new IwakButtonAtlas();
     private final DissidiaIconAtlas dissidiaAtlas = new DissidiaIconAtlas();
 
-    // Dissidia FF: direct right-screen empty-space touch drag -> virtual D-Pad camera rotation!
+    // Dissidia FF: direct right-screen empty-space touch-swipe -> smooth virtual D-Pad camera!
     private int camDragPointer = -1;
     private float camAnchorX = 0f, camAnchorY = 0f;
+    private float camLastX = 0f, camLastY = 0f;
+    private float camIdleRefX = 0f, camIdleRefY = 0f;
     private int camDragDpadMask = 0;
+    private final Runnable camStopRunnable = () -> {
+        if (camDragPointer != -1 && camDragDpadMask != 0) {
+            camAnchorX = camLastX;
+            camAnchorY = camLastY;
+            camDragDpadMask = 0;
+            pushToNative();
+        }
+    };
 
     // Left Analog Stick (LS) — ergonomic lower-left position matching PS4/Dolphin minimalist reference
     private float stickDefX = 0.215f, stickDefY = 0.740f, stickDefR = 0.132f;
@@ -281,6 +291,10 @@ public class LiquidGlassPadView extends View {
         return settings.stickMode == 0 || settings.stickMode == 2;
     }
 
+    private boolean showRightStick() {
+        return !BuildConfig.IS_DISSIDIA && settings.showRightStick;
+    }
+
     // -------------------------------------------------------- Geometry helpers
 
     private void getControlBounds(Control k, RectF out) {
@@ -377,7 +391,7 @@ public class LiquidGlassPadView extends View {
         if (showStick() && Math.hypot(x - stickFx * getWidth(), y - stickFy * getHeight()) <= stickFr * getHeight() * 1.15f) {
             return "STICK";
         }
-        if (settings.showRightStick && Math.hypot(x - rstickFx * getWidth(), y - rstickFy * getHeight()) <= rstickFr * getHeight() * 1.15f) {
+        if (showRightStick() && Math.hypot(x - rstickFx * getWidth(), y - rstickFy * getHeight()) <= rstickFr * getHeight() * 1.15f) {
             return "RSTICK";
         }
         if (showDpad() && Math.hypot(x - dpadFx * getWidth(), y - dpadFy * getHeight()) <= dpadFr * getHeight() * 1.15f) {
@@ -452,8 +466,8 @@ public class LiquidGlassPadView extends View {
             }
         }
 
-        // Optional Right Stick
-        if (settings.showRightStick && rstickPointer == -1) {
+        // Optional Right Stick (GEB only; Dissidia uses right-screen touch-swipe camera)
+        if (showRightStick() && rstickPointer == -1) {
             float rx = rstickFx * getWidth(), ry = rstickFy * getHeight();
             float r = rstickFr * getHeight();
             if (Math.hypot(x - rx, y - ry) <= r * 1.25f) {
@@ -468,7 +482,7 @@ public class LiquidGlassPadView extends View {
             float sx = stickFx * getWidth(), sy = stickFy * getHeight();
             float r = stickFr * getHeight();
             boolean inZone = (BuildConfig.IS_DISSIDIA || settings.floatingStick)
-                    ? (x < getWidth() * 0.44f)
+                    ? (x < getWidth() * 0.40f)
                     : (Math.hypot(x - sx, y - sy) <= r * 1.35f);
             if (inZone) {
                 stickPointer = pid;
@@ -480,12 +494,13 @@ public class LiquidGlassPadView extends View {
             }
         }
 
-        // Dissidia FF: touch-drag any empty space on right half to rotate arena camera smoothly via D-Pad!
-        if (BuildConfig.IS_DISSIDIA && camDragPointer == -1 && x >= getWidth() * 0.44f) {
+        // Dissidia FF: touch-swipe any empty space on the right side to orbit camera smoothly via D-Pad!
+        if (BuildConfig.IS_DISSIDIA && camDragPointer == -1 && x >= getWidth() * 0.40f) {
             camDragPointer = pid;
-            camAnchorX = x;
-            camAnchorY = y;
+            camAnchorX = camLastX = camIdleRefX = x;
+            camAnchorY = camLastY = camIdleRefY = y;
             camDragDpadMask = 0;
+            removeCallbacks(camStopRunnable);
         }
     }
 
@@ -497,13 +512,36 @@ public class LiquidGlassPadView extends View {
         } else if (pid == dpadPointer) {
             updateDpadMask(x - dpadFx * getWidth(), y - dpadFy * getHeight());
         } else if (pid == camDragPointer) {
-            float deadzone = Math.max(18f, getHeight() * 0.032f);
+            camLastX = x;
+            camLastY = y;
+            float deadzone = Math.max(12f, getHeight() * 0.020f);
+            float maxLeash = Math.max(40f, getHeight() * 0.068f);
             float dx = x - camAnchorX;
             float dy = y - camAnchorY;
+            if (dx > maxLeash) {
+                camAnchorX = x - maxLeash;
+                dx = maxLeash;
+            } else if (dx < -maxLeash) {
+                camAnchorX = x + maxLeash;
+                dx = -maxLeash;
+            }
+            if (dy > maxLeash) {
+                camAnchorY = y - maxLeash;
+                dy = maxLeash;
+            } else if (dy < -maxLeash) {
+                camAnchorY = y + maxLeash;
+                dy = -maxLeash;
+            }
             int m = 0;
             if (Math.abs(dx) > deadzone) m |= (dx > 0f ? DPAD_RIGHT : DPAD_LEFT);
-            if (Math.abs(dy) > deadzone * 1.25f) m |= (dy > 0f ? DPAD_DOWN : DPAD_UP);
+            if (Math.abs(dy) > deadzone * 1.35f) m |= (dy > 0f ? DPAD_DOWN : DPAD_UP);
             camDragDpadMask = m;
+            if (Math.hypot(x - camIdleRefX, y - camIdleRefY) >= 4f) {
+                camIdleRefX = x;
+                camIdleRefY = y;
+                removeCallbacks(camStopRunnable);
+                if (m != 0) postDelayed(camStopRunnable, 85);
+            }
         }
     }
 
@@ -530,10 +568,12 @@ public class LiquidGlassPadView extends View {
         if (pid == camDragPointer) {
             camDragPointer = -1;
             camDragDpadMask = 0;
+            removeCallbacks(camStopRunnable);
         }
     }
 
     public void releaseAllInputs() {
+        removeCallbacks(camStopRunnable);
         backHalfPointer = -1;
         menuHalfPointer = -1;
         startHalfPointer = -1;
@@ -674,8 +714,8 @@ public class LiquidGlassPadView extends View {
             }
         }
 
-        // 3. Optional Right Stick (RS Camera)
-        if (settings.showRightStick) {
+        // 3. Optional Right Stick (RS Camera — disabled on Dissidia FF in favor of touch-swipe camera)
+        if (showRightStick()) {
             if (useIwak) {
                 iwakAtlas.drawStick(c, rstickFx * w, rstickFy * h, rstickFr * h,
                         rstickTiltX, rstickTiltY, rstickPointer != -1,

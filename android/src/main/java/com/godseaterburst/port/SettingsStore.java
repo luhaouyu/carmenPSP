@@ -16,7 +16,7 @@ public final class SettingsStore {
     public static final int PRESET_CUSTOM = 3;
     public static final int PRESET_RECORD = 4;    // 2x PSP, 60fps interpolated locked, SMAA OFF
 
-    private static final int CURRENT_PREFS_VERSION = 3;
+    private static final int CURRENT_PREFS_VERSION = 4;
 
     // Video & Performance
     public int perfPreset = PRESET_BALANCED;
@@ -40,7 +40,7 @@ public final class SettingsStore {
     public boolean hapticTouch = true;
     public boolean gamepadRumble = false;
     public boolean showBlackWhite = false;     // PSP only has L / R (no L2/R2)
-    public boolean showRightStick = true;      // Right Stick -> PSP D-Pad Camera!
+    public boolean showRightStick = !BuildConfig.IS_DISSIDIA; // GEB: Right Stick -> D-Pad; Dissidia: Touch-Swipe Camera
     public boolean showButtonHints = true;     // Action labels (Devour, Jump, Slash, Dash)
 
     // Audio & Custom Music
@@ -111,7 +111,11 @@ public final class SettingsStore {
         s.hapticTouch = p.getBoolean("hapticTouch", true);
         s.gamepadRumble = p.getBoolean("gamepadRumble", false);
         s.showBlackWhite = false;
-        s.showRightStick = p.getBoolean("showRightStick", true);
+        s.showRightStick = p.getBoolean("showRightStick", !BuildConfig.IS_DISSIDIA);
+        if (BuildConfig.IS_DISSIDIA && savedVersion < CURRENT_PREFS_VERSION) {
+            s.showRightStick = false;
+            p.edit().putBoolean("showRightStick", false).apply();
+        }
         s.showButtonHints = p.getBoolean("showButtonHints", true);
 
         s.masterVolume = p.getInt("masterVolume", 100);
