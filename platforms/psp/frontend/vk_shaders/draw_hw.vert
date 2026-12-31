@@ -4,11 +4,11 @@
 // lighting, TexGen, view-space fog, and linear clip-space viewport mapping directly on the GPU.
 
 layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec3 a_normal;
+layout(location = 1) in vec3 a_normal;   // SNORM8x4 -> -1..1
 layout(location = 2) in vec2 a_uv;
-layout(location = 3) in vec4 a_color;    // UNORM8 -> 0..1
-layout(location = 4) in vec4 a_weights0; // bone weights 0..3
-layout(location = 5) in vec4 a_weights1; // bone weights 4..7
+layout(location = 3) in vec4 a_color;    // UNORM8x4 -> 0..1
+layout(location = 4) in vec4 a_weights0; // UNORM16x4 -> 0..1 (scaled by 2.0 for PSP 0..2 range)
+layout(location = 5) in vec4 a_weights1; // UNORM16x4 -> 0..1 (scaled by 2.0 for PSP 0..2 range)
 
 layout(push_constant) uniform DrawPush {
     vec4 uv_xform;       // xy = scale, zw = offset
@@ -72,6 +72,9 @@ void main() {
         vec3 sp = vec3(0.0);
         vec3 sn = vec3(0.0);
         // Unrolled bone weights (avoids local float[8] array spills on Mali Valhall / Adreno).
+        // Weights are encoded as UNORM16 representing [0..2.0], so multiply by 2.0 here.
+        vec4 w0 = a_weights0 * 2.0;
+        vec4 w1 = a_weights1 * 2.0;
         #define APPLY_BONE(IDX, W)                                                               \
             if ((IDX) < bone_count && (W) != 0.0) {                                              \
                 uint base = (IDX) * 3u;                                                          \
@@ -83,15 +86,15 @@ void main() {
                     sn += vec3(dot(r0.xyz, a_normal), dot(r1.xyz, a_normal), dot(r2.xyz, a_normal)) * (W); \
                 }                                                                                \
             }
-        APPLY_BONE(0u, a_weights0.x)
-        APPLY_BONE(1u, a_weights0.y)
-        APPLY_BONE(2u, a_weights0.z)
-        APPLY_BONE(3u, a_weights0.w)
+        APPLY_BONE(0u, w0.x)
+        APPLY_BONE(1u, w0.y)
+        APPLY_BONE(2u, w0.z)
+        APPLY_BONE(3u, w0.w)
         if (bone_count > 4u) {
-            APPLY_BONE(4u, a_weights1.x)
-            APPLY_BONE(5u, a_weights1.y)
-            APPLY_BONE(6u, a_weights1.z)
-            APPLY_BONE(7u, a_weights1.w)
+            APPLY_BONE(4u, w1.x)
+            APPLY_BONE(5u, w1.y)
+            APPLY_BONE(6u, w1.z)
+            APPLY_BONE(7u, w1.w)
         }
         #undef APPLY_BONE
         model_pos = sp;

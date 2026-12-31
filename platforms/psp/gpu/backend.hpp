@@ -34,16 +34,16 @@ struct DrawInfo {
     std::array<float, 8> viewport{}; // x, y, z scale; x, y, z centre; the screen offset x, y
 };
 
-// carmenPSP Full GPU Hardware T&L vertex & uniform structures (matches vk_shaders/draw_hw.vert std140).
+// carmenPSP Full GPU Hardware T&L compact 44-byte vertex (matches draw_hw.vert / draw_hw_fast.vert).
 struct HwVertex {
-    float pos[3]{};
-    float normal[3]{};
-    float uv[2]{};
-    std::uint8_t color[4]{255, 255, 255, 255};
-    float weights0[4]{};
-    float weights1[4]{};
+    float pos[3]{};                    // 12 B (R32G32B32_SFLOAT)
+    std::int8_t normal[4]{0, 0, 0, 0}; //  4 B (R8G8B8A8_SNORM)
+    float uv[2]{};                     //  8 B (R32G32_SFLOAT)
+    std::uint8_t color[4]{255, 255, 255, 255}; // 4 B (R8G8B8A8_UNORM)
+    std::uint16_t weights0[4]{};       //  8 B (R16G16B16A16_UNORM * 2.0)
+    std::uint16_t weights1[4]{};       //  8 B (R16G16B16A16_UNORM * 2.0)
 };
-static_assert(sizeof(HwVertex) == 68);
+static_assert(sizeof(HwVertex) == 44);
 
 struct HwUniforms {
     float world[16]{};           // 64
@@ -90,11 +90,11 @@ public:
     // direct TRIANGLE_LIST draws), uniform transform/skinning/lighting block, and a world-space centroid sample for
     // 60 FPS frame matching.
     [[nodiscard]] virtual bool supports_hw_tl() const noexcept { return false; }
-    virtual void draw_hw(const Ge &ge, const HwUniforms &ubo, std::uint64_t ubo_gen, const HwVertex *verts,
-                         std::size_t vert_count, const std::uint32_t *indices, std::size_t index_count,
-                         const float world_centroid[3], std::uint32_t centroid_weight) {
-        (void)ge; (void)ubo; (void)ubo_gen; (void)verts; (void)vert_count; (void)indices; (void)index_count;
-        (void)world_centroid; (void)centroid_weight;
+    virtual void draw_hw(const Ge &ge, const HwUniforms &ubo, std::uint64_t ubo_gen, bool continuation,
+                         const HwVertex *verts, std::size_t vert_count, const std::uint32_t *indices,
+                         std::size_t index_count, const float world_centroid[3], std::uint32_t centroid_weight) {
+        (void)ge; (void)ubo; (void)ubo_gen; (void)continuation; (void)verts; (void)vert_count; (void)indices;
+        (void)index_count; (void)world_centroid; (void)centroid_weight;
     }
     // Axis-aligned rectangle between two corners; color, depth and fog come from `b`.
     virtual void sprite(const Ge &ge, const Vertex &a, const Vertex &b) = 0;

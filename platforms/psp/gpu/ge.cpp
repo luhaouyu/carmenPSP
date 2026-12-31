@@ -249,6 +249,7 @@ Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &o
         layers_end_ += 8u;
     }
     layer_ = DrawInfo::kNoLayer;
+    last_hw_raster_gen_ = 0;
     const ListResult result = run_commands(pc, stall, on_event);
     if (backend_ != nullptr) backend_->flush();
     return result;
@@ -336,13 +337,14 @@ void Ge::execute(std::uint32_t word, std::uint32_t) {
         }
         ++tl_state_gen_;
         return;
-    case kLoadClut: load_clut(data); return;
-    case kTransferStart: block_transfer(data); return;
+    case kLoadClut: load_clut(data); ++raster_state_gen_; return;
+    case kTransferStart: block_transfer(data); ++raster_state_gen_; return;
     default:
         if (cmd >= kMorphWeight0 && cmd < kMorphWeight0 + 8) morph_[cmd - kMorphWeight0] = float24(data);
         if ((cmd >= kViewportXScale && cmd <= kViewportZCenter) || cmd == kOffsetX || cmd == kOffsetY) ++camera_generation_;
         if (regs_[cmd] != data) {
             regs_[cmd] = data;
+            ++raster_state_gen_;
             if ((cmd >= kLightingEnable && cmd <= kFogEnable) ||
                 (cmd >= kViewportXScale && cmd <= kOffsetY) ||
                 (cmd >= kReverseNormal && cmd <= 0x9Au) ||
@@ -690,7 +692,18 @@ void Ge::draw_primitive(std::uint32_t data) {
     ++stats_.primitives;
     stats_.vertices += count;
 
-    if (backend_ != nullptr) {
+    const unsigned morphs = ((vt >> 18u) & 7u) + 1u;
+    const std::uint32_t tex_map = regs_[kTexMapMode] & 3u;
+    const bool clear_mode = (regs_[kClearMode] & 1u) != 0;
+    const bool flat_shade = (regs_[kShadeMode] & 1u) == 0;
+    const bool use_hw_tl = backend_ != nullptr && backend_->supports_hw_tl() && !through && !clear_mode &&
+                           !flat_shade && morphs == 1u && tex_map != 2u && count >= 3u &&
+                           (type == 3u || type == 4u || type == 5u);
+    const bool hw_continuation = use_hw_tl && (raster_state_gen_ == last_hw_raster_gen_) &&
+                                 (tl_state_gen_ == cached_hw_ubo_gen_) && (vt == cached_hw_ubo_vt_) &&
+                                 (layer_ == last_hw_layer_);
+
+    if (backend_ != nullptr && !hw_continuation) {
         DrawInfo draw;
         draw.vertex_address = vaddr;
         draw.index_address = index_format != 0 ? iaddr : 0u;
@@ -702,7 +715,7 @@ void Ge::draw_primitive(std::uint32_t data) {
         draw.layer = layer_;
         draw.primitive = static_cast<std::uint8_t>(type);
         draw.through = through;
-        draw.clear = (regs_[kClearMode] & 1u) != 0;
+        draw.clear = clear_mode;
         draw.target = regs_[kFramebufPtr] & 0x1FFFF0u;
         draw.world = world_.m;
         draw.view = view_.m;
@@ -718,20 +731,15 @@ void Ge::draw_primitive(std::uint32_t data) {
     const Layout layout = layout_for(vt);
     const unsigned tc_fmt = vt & 3u, color_fmt = (vt >> 2u) & 7u, normal_fmt = (vt >> 5u) & 3u, pos_fmt = (vt >> 7u) & 3u;
     const unsigned weight_fmt = (vt >> 9u) & 3u, weight_count = ((vt >> 14u) & 7u) + 1u;
-    const unsigned morphs = ((vt >> 18u) & 7u) + 1u;
     const unsigned pf = pos_fmt != 0 ? pos_fmt : 3u;
     const bool lighting = !through && (regs_[kLightingEnable] & 1u) != 0;
     const bool fog_enable = !through && (regs_[kFogEnable] & 1u) != 0;
-    const std::uint32_t tex_map = regs_[kTexMapMode] & 3u;
     const std::uint32_t tex_src = (regs_[kTexMapMode] >> 8u) & 3u;
     const bool need_normal = lighting || (tex_map == 1u && tex_src >= 2u);
 
     // carmenPSP Full GPU Hardware T&L fast path: offloads 8-bone skinning, World/View/Proj transform,
     // PSP 4-light Phong/Blinn-Phong lighting, TexGen, fog, and hardware clipping to Vulkan draw_hw.vert.
-    const bool clear_mode = (regs_[kClearMode] & 1u) != 0;
-    const bool flat_shade = (regs_[kShadeMode] & 1u) == 0;
-    if (backend_ != nullptr && backend_->supports_hw_tl() && !through && !clear_mode && !flat_shade && morphs == 1u &&
-        tex_map != 2u && count >= 3u && (type == 3u || type == 4u || type == 5u)) {
+    if (use_hw_tl) {
         const unsigned active_bones = (weight_fmt != 0u) ? std::min(weight_count, 8u) : 0u;
         // Dirty-tracked UBO cache: consecutive strips sharing transforms/bones/lights skip prepare_lighting(),
         // mul44_m43(), and 1.1 KB UBO packing, and merge into ONE vkCmdDrawIndexed call in VkBackend!
@@ -842,14 +850,19 @@ void Ge::draw_primitive(std::uint32_t data) {
             if (normal_fmt != 0u && need_normal) {
                 const std::uint8_t *np = raw_v + layout.normal_offset;
                 if (normal_fmt == 1u) {
-                    for (unsigned k = 0; k < 3; ++k) hv.normal[k] = static_cast<float>(static_cast<std::int8_t>(np[k])) * (1.0f / 128.0f);
+                    hv.normal[0] = static_cast<std::int8_t>(np[0]);
+                    hv.normal[1] = static_cast<std::int8_t>(np[1]);
+                    hv.normal[2] = static_cast<std::int8_t>(np[2]);
                 } else if (normal_fmt == 2u) {
-                    for (unsigned k = 0; k < 3; ++k) hv.normal[k] = static_cast<float>(static_cast<std::int16_t>(load_u16_raw(np + k * 2u))) * (1.0f / 32768.0f);
+                    hv.normal[0] = static_cast<std::int8_t>(static_cast<std::int16_t>(load_u16_raw(np)) >> 8);
+                    hv.normal[1] = static_cast<std::int8_t>(static_cast<std::int16_t>(load_u16_raw(np + 2u)) >> 8);
+                    hv.normal[2] = static_cast<std::int8_t>(static_cast<std::int16_t>(load_u16_raw(np + 4u)) >> 8);
                 } else {
-                    for (unsigned k = 0; k < 3; ++k) hv.normal[k] = load_f32_raw(np + k * 4u);
+                    for (unsigned k = 0; k < 3; ++k) {
+                        hv.normal[k] = static_cast<std::int8_t>(std::clamp(load_f32_raw(np + k * 4u) * 127.0f, -127.0f, 127.0f));
+                    }
                 }
-            } else {
-                hv.normal[0] = hv.normal[1] = hv.normal[2] = 0.0f;
+                hv.normal[3] = 0;
             }
             if (tc_fmt != 0u) {
                 const std::uint8_t *tp = raw_v + layout.tc_offset;
@@ -875,16 +888,18 @@ void Ge::draw_primitive(std::uint32_t data) {
             }
             if (active_bones > 0u) {
                 const std::uint8_t *wp = raw_v + layout.weight_offset;
-                float w[8] = {};
+                std::uint16_t w[8] = {};
                 if (weight_fmt == 1u) {
-                    for (unsigned k = 0; k < active_bones; ++k) w[k] = static_cast<float>(wp[k]) * (1.0f / 128.0f);
+                    for (unsigned k = 0; k < active_bones; ++k) w[k] = static_cast<std::uint16_t>(wp[k]) << 8u;
                 } else if (weight_fmt == 2u) {
-                    for (unsigned k = 0; k < active_bones; ++k) w[k] = static_cast<float>(load_u16_raw(wp + k * 2u)) * (1.0f / 32768.0f);
+                    for (unsigned k = 0; k < active_bones; ++k) w[k] = load_u16_raw(wp + k * 2u);
                 } else {
-                    for (unsigned k = 0; k < active_bones; ++k) w[k] = load_f32_raw(wp + k * 4u);
+                    for (unsigned k = 0; k < active_bones; ++k) {
+                        w[k] = static_cast<std::uint16_t>(std::clamp(load_f32_raw(wp + k * 4u) * 32767.5f, 0.0f, 65535.0f));
+                    }
                 }
-                std::memcpy(hv.weights0, w, 16);
-                std::memcpy(hv.weights1, w + 4, 16);
+                std::memcpy(hv.weights0, w, 8);
+                std::memcpy(hv.weights1, w + 4, 8);
             }
         };
 
@@ -981,11 +996,16 @@ void Ge::draw_primitive(std::uint32_t data) {
                 mul43(world_, hw_verts_[idx].pos, wp);
                 wsum[0] += wp[0]; wsum[1] += wp[1]; wsum[2] += wp[2];
             }
-            backend_->draw_hw(*this, cached_hw_ubo_, ubo_key, hw_verts_.data(), draw_vcount,
+            backend_->draw_hw(*this, cached_hw_ubo_, ubo_key, hw_continuation, hw_verts_.data(), draw_vcount,
                               hw_indices_.data(), hw_indices_.size(), wsum, samples);
+            last_hw_raster_gen_ = raster_state_gen_;
+            last_hw_layer_ = layer_;
+        } else {
+            last_hw_raster_gen_ = 0;
         }
         return;
     }
+    last_hw_raster_gen_ = 0;
 
     if (lighting) prepare_lighting(); // once per draw (see LightSetup)
     const float tex_su = float24(regs_[kTexScaleU]), tex_sv = float24(regs_[kTexScaleV]);

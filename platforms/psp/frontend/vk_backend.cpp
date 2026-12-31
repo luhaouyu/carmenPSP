@@ -356,6 +356,7 @@ struct TapeEntry {
     bool raw_complete = true;
     // carmenPSP GPU Hardware T&L replay indices into per-frame flat HwArena (zero heap alloc per draw).
     bool is_hw{false};
+    bool hw_fast{false};
     std::uint32_t hw_draw_index{0xFFFFFFFFu};
     std::uint64_t hw_ubo_gen{0};
     std::uint32_t hw_vfirst{}, hw_vcount{}, hw_ifirst{}, hw_icount{}, hw_ubo_idx{};
@@ -709,38 +710,40 @@ public:
         return hw_tl_enabled_ && draw_hw_vs_ != VK_NULL_HANDLE;
     }
 
-    void draw_hw(const gpu::Ge &ge, const gpu::HwUniforms &ubo, std::uint64_t ubo_gen, const gpu::HwVertex *verts,
-                 std::size_t vert_count, const std::uint32_t *indices, std::size_t index_count,
-                 const float world_centroid[3], std::uint32_t centroid_weight) override {
+    void draw_hw(const gpu::Ge &ge, const gpu::HwUniforms &ubo, std::uint64_t ubo_gen, bool continuation,
+                 const gpu::HwVertex *verts, std::size_t vert_count, const std::uint32_t *indices,
+                 std::size_t index_count, const float world_centroid[3], std::uint32_t centroid_weight) override {
         if (vert_count == 0u || indices == nullptr || index_count == 0u) return;
         if (!batch_.empty() || !raw_batch_.empty()) draw_batch();
-        prepare(ge);
-        setup_.layer = draw_layer_;
+        // Fast continuation: skip 40-register DrawKey copy in prepare(ge) when GE guarantees zero state changes!
+        if (!continuation || !have_state_) {
+            prepare(ge);
+            setup_.layer = draw_layer_;
+        }
         if (shown_target(setup_.target) && (key_reg(setup_.key, kClearMode) & 1u) == 0u) {
             frame_has_3d_ = true;
         }
+        // Select ultra-light draw_hw_fast.vert when 0 bones, unlit, and standard UV (max Mali-G57 occupancy).
+        const bool is_fast_vs = (ubo.hw_flags[0] == 0u) && ((ubo.hw_flags[1] & (1u | (3u << 8u))) == 0u);
 
         if (interpolate_) {
-            std::uint32_t draw_idx = 0xFFFFFFFFu;
-            if (!recording_.empty()) {
-                draw_idx = static_cast<std::uint32_t>(recording_.size() - 1u);
-                interpolation::DrawSummary &summary = recording_.back();
-                if (centroid_weight > 0u) {
+            const bool merge_tape =
+                !tape_.empty() && tape_.back().is_hw &&
+                (continuation ||
+                 (tape_.back().hw_ubo_gen == ubo_gen &&
+                  tape_.back().setup.target == setup_.target &&
+                  tape_.back().setup.texture_id == setup_.texture_id &&
+                  tape_.back().setup.cullable == setup_.cullable &&
+                  tape_.back().setup.key == setup_.key));
+            if (merge_tape) {
+                TapeEntry &te = tape_.back();
+                if (centroid_weight > 0u && te.hw_draw_index < recording_.size()) {
+                    interpolation::DrawSummary &summary = recording_[te.hw_draw_index];
                     summary.world_sum[0] += world_centroid[0];
                     summary.world_sum[1] += world_centroid[1];
                     summary.world_sum[2] += world_centroid[2];
                     summary.world_points += centroid_weight;
                 }
-            }
-            const bool merge_tape =
-                !tape_.empty() && tape_.back().is_hw &&
-                tape_.back().hw_ubo_gen == ubo_gen &&
-                tape_.back().setup.target == setup_.target &&
-                tape_.back().setup.texture_id == setup_.texture_id &&
-                tape_.back().setup.cullable == setup_.cullable &&
-                tape_.back().setup.key == setup_.key;
-            if (merge_tape) {
-                TapeEntry &te = tape_.back();
                 const std::uint32_t vbase = te.hw_vcount;
                 tape_hw_.verts.insert(tape_hw_.verts.end(), verts, verts + vert_count);
                 const std::size_t old_isize = tape_hw_.indices.size();
@@ -750,6 +753,17 @@ public:
                 te.hw_vcount += static_cast<std::uint32_t>(vert_count);
                 te.hw_icount += static_cast<std::uint32_t>(index_count);
             } else {
+                std::uint32_t draw_idx = 0xFFFFFFFFu;
+                if (!recording_.empty()) {
+                    draw_idx = static_cast<std::uint32_t>(recording_.size() - 1u);
+                    interpolation::DrawSummary &summary = recording_.back();
+                    if (centroid_weight > 0u) {
+                        summary.world_sum[0] += world_centroid[0];
+                        summary.world_sum[1] += world_centroid[1];
+                        summary.world_sum[2] += world_centroid[2];
+                        summary.world_points += centroid_weight;
+                    }
+                }
                 if (tape_.size() >= 20000) {
                     tape_.clear();
                     tape_hw_.clear();
@@ -758,6 +772,7 @@ public:
                 TapeEntry te{};
                 te.setup = setup_;
                 te.is_hw = true;
+                te.hw_fast = is_fast_vs;
                 te.hw_draw_index = draw_idx;
                 te.hw_ubo_gen = ubo_gen;
                 te.hw_vfirst = static_cast<std::uint32_t>(tape_hw_.verts.size());
@@ -775,17 +790,18 @@ public:
         // Merge consecutive GPU HW T&L strips sharing identical state + UBO into ONE vkCmdDrawIndexed call!
         const bool merge_pending =
             !pending_.empty() && pending_.back().is_hw &&
-            pending_.back().hw_ubo_gen == ubo_gen &&
-            pending_.back().setup.target == setup_.target &&
-            pending_.back().setup.texture_id == setup_.texture_id &&
-            pending_.back().setup.cullable == setup_.cullable &&
-            pending_.back().setup.key == setup_.key;
+            (continuation ||
+             (pending_.back().hw_ubo_gen == ubo_gen &&
+              pending_.back().setup.target == setup_.target &&
+              pending_.back().setup.texture_id == setup_.texture_id &&
+              pending_.back().setup.cullable == setup_.cullable &&
+              pending_.back().setup.key == setup_.key));
         if (merge_pending) {
             ++frame_hw_merged_;
             PendingDraw &pd = pending_.back();
             const std::uint32_t vbase = pd.hw_vcount;
             pending_hw_verts_.insert(pending_hw_verts_.end(), verts, verts + vert_count);
-        frame_hw_verts_ += static_cast<std::uint32_t>(vert_count);
+            frame_hw_verts_ += static_cast<std::uint32_t>(vert_count);
             const std::size_t old_isize = pending_hw_indices_.size();
             pending_hw_indices_.resize(old_isize + index_count);
             std::uint32_t *dst_i = pending_hw_indices_.data() + old_isize;
@@ -794,9 +810,11 @@ public:
             pd.hw_icount += static_cast<std::uint32_t>(index_count);
         } else {
             ++frame_hw_draws_;
+            if (is_fast_vs) ++frame_hw_fast_;
             PendingDraw pd{};
             pd.setup = setup_;
             pd.is_hw = true;
+            pd.hw_fast = is_fast_vs;
             pd.hw_ubo_gen = ubo_gen;
             pd.hw_vfirst = static_cast<std::uint32_t>(pending_hw_verts_.size());
             pd.hw_vcount = static_cast<std::uint32_t>(vert_count);
@@ -804,7 +822,7 @@ public:
             pd.hw_icount = static_cast<std::uint32_t>(index_count);
             pd.hw_ubo_idx = static_cast<std::uint32_t>(pending_hw_ubos_.size());
             pending_hw_verts_.insert(pending_hw_verts_.end(), verts, verts + vert_count);
-        frame_hw_verts_ += static_cast<std::uint32_t>(vert_count);
+            frame_hw_verts_ += static_cast<std::uint32_t>(vert_count);
             pending_hw_indices_.insert(pending_hw_indices_.end(), indices, indices + index_count);
             pending_hw_ubos_.push_back(ubo);
             pending_.push_back(pd);
@@ -997,6 +1015,7 @@ private:
         std::uint32_t hw_ifirst{}, hw_icount{};
         std::uint32_t hw_ubo_idx{};
         bool is_hw{false};
+        bool hw_fast{false};
     };
 
     // ---- Vulkan helpers
@@ -1051,7 +1070,7 @@ private:
                    std::uint32_t first, std::uint32_t count);
     void emit_hw_draw(VkCommandBuffer cmd, const DrawSetup &setup, RenderTarget &rt, VkBuffer vb, VkDeviceSize vb_off,
                       std::uint32_t vfirst, std::uint32_t vcount, VkBuffer ib, VkDeviceSize ib_off,
-                      std::uint32_t ifirst, std::uint32_t icount, std::uint32_t ubo_dyn_off);
+                      std::uint32_t ifirst, std::uint32_t icount, std::uint32_t ubo_dyn_off, bool hw_fast);
     void update_stretch();
     void apply_live_scale();
     void apply_live_fps();
@@ -1191,7 +1210,7 @@ private:
     VkDescriptorSetLayout hw_ubo_set_layout_{};
     VkPipelineLayout draw_pipeline_layout_{};
     VkPipelineLayout hw_pipeline_layout_{};
-    VkShaderModule draw_vs_{}, draw_hw_vs_{}, draw_fs_{}, draw_fs_opaque_{};
+    VkShaderModule draw_vs_{}, draw_hw_vs_{}, draw_hw_fast_vs_{}, draw_fs_{}, draw_fs_opaque_{};
     std::unique_ptr<vk::PipelineCache> pipeline_cache_;
     std::unordered_map<std::uint64_t, VkPipeline> pipelines_;
     std::array<VkSampler, 8> samplers_{}; // (linear<<2)|(clamp_s<<1)|clamp_t
@@ -1278,7 +1297,8 @@ private:
     std::vector<gpu::HwVertex> pending_hw_verts_;
     std::vector<std::uint32_t> pending_hw_indices_;
     std::vector<gpu::HwUniforms> pending_hw_ubos_;
-    std::uint32_t frame_hw_draws_{0}, frame_hw_merged_{0}, frame_hw_verts_{0};
+    std::uint32_t frame_hw_draws_{0}, frame_hw_fast_{0}, frame_hw_merged_{0}, frame_hw_verts_{0};
+    double last_interp_ms_{0.0};
     std::vector<std::uint32_t> pixels_;
 
     // Widescreen
@@ -1474,6 +1494,7 @@ bool VkBackend::init() {
     };
     if (!make_module(kDrawVertSpirv, sizeof kDrawVertSpirv, draw_vs_) ||
         !make_module(kDrawHwVertSpirv, sizeof kDrawHwVertSpirv, draw_hw_vs_) ||
+        !make_module(kDrawHwFastVertSpirv, sizeof kDrawHwFastVertSpirv, draw_hw_fast_vs_) ||
         !make_module(kDrawFragSpirv, sizeof kDrawFragSpirv, draw_fs_) ||
         !make_module(kDrawOpaqueFragSpirv, sizeof kDrawOpaqueFragSpirv, draw_fs_opaque_)) {
         return false;
@@ -1661,6 +1682,7 @@ void VkBackend::shutdown() {
     pipeline_cache_.reset();
     if (draw_vs_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_vs_, nullptr);
     if (draw_hw_vs_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_hw_vs_, nullptr);
+    if (draw_hw_fast_vs_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_hw_fast_vs_, nullptr);
     if (draw_fs_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_fs_, nullptr);
     if (draw_fs_opaque_ != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, draw_fs_opaque_, nullptr);
     if (hw_pipeline_layout_ != VK_NULL_HANDLE) api_.vkDestroyPipelineLayout(dev_, hw_pipeline_layout_, nullptr);
@@ -2179,9 +2201,10 @@ VkPipeline VkBackend::get_pipeline(std::uint64_t key) {
 
     const bool use_opaque = ((key >> 49u) & 1u) != 0;
     const bool is_hw = ((key >> 52u) & 1u) != 0;
+    const bool is_hw_fast = is_hw && (((key >> 53u) & 1u) != 0);
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,
-                 is_hw ? draw_hw_vs_ : draw_vs_, "main", nullptr};
+                 is_hw ? (is_hw_fast ? draw_hw_fast_vs_ : draw_hw_vs_) : draw_vs_, "main", nullptr};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
                  use_opaque ? draw_fs_opaque_ : draw_fs_, "main", nullptr};
 
@@ -2196,16 +2219,16 @@ VkPipeline VkBackend::get_pipeline(std::uint64_t key) {
     };
     VkVertexInputAttributeDescription vattrs_hw[6] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gpu::HwVertex, pos)},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gpu::HwVertex, normal)},
+        {1, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(gpu::HwVertex, normal)},
         {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(gpu::HwVertex, uv)},
         {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gpu::HwVertex, color)},
-        {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(gpu::HwVertex, weights0)},
-        {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(gpu::HwVertex, weights1)},
+        {4, 0, VK_FORMAT_R16G16B16A16_UNORM, offsetof(gpu::HwVertex, weights0)},
+        {5, 0, VK_FORMAT_R16G16B16A16_UNORM, offsetof(gpu::HwVertex, weights1)},
     };
     auto vi = vk::make<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &vbind;
-    vi.vertexAttributeDescriptionCount = is_hw ? 6u : 5u;
+    vi.vertexAttributeDescriptionCount = is_hw ? (is_hw_fast ? 4u : 6u) : 5u;
     vi.pVertexAttributeDescriptions = is_hw ? vattrs_hw : vattrs_sw;
 
     auto ia = vk::make<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
@@ -2814,7 +2837,7 @@ void VkBackend::emit_draw(VkCommandBuffer cmd, const DrawSetup &setup, RenderTar
 void VkBackend::emit_hw_draw(VkCommandBuffer cmd, const DrawSetup &setup, RenderTarget &rt, VkBuffer vb,
                              VkDeviceSize vb_off, std::uint32_t vfirst, std::uint32_t vcount, VkBuffer ib,
                              VkDeviceSize ib_off, std::uint32_t ifirst, std::uint32_t icount,
-                             std::uint32_t ubo_dyn_off) {
+                             std::uint32_t ubo_dyn_off, bool hw_fast) {
     const auto R = [&](std::uint32_t reg) { return key_reg(setup.key, reg); };
     const bool clear = (R(kClearMode) & 1u) != 0;
     const bool textured = !clear && (R(kTextureMapEnable) & 1u) != 0;
@@ -2847,7 +2870,8 @@ void VkBackend::emit_hw_draw(VkCommandBuffer cmd, const DrawSetup &setup, Render
     float blend_constants[4];
     std::uint32_t stencil_ref = 0, stencil_cmp = 0xFFu, stencil_write = 0u;
     const std::uint64_t pkey =
-        make_pipeline_key(setup, blend_constants, stencil_ref, stencil_cmp, stencil_write) | (1ull << 52u);
+        make_pipeline_key(setup, blend_constants, stencil_ref, stencil_cmp, stencil_write) | (1ull << 52u) |
+        (hw_fast ? (1ull << 53u) : 0ull);
     VkPipeline pipe = get_pipeline(pkey);
     if (pipe == VK_NULL_HANDLE) return;
 
@@ -2979,7 +3003,7 @@ void VkBackend::submit_pending() {
             const std::uint32_t ubo_off =
                 static_cast<std::uint32_t>(a_hu.off + static_cast<VkDeviceSize>(d.hw_ubo_idx) * ubo_stride_);
             emit_hw_draw(cmd, d.setup, it->second, a_hv.buf, a_hv.off, d.hw_vfirst, d.hw_vcount, a_hi.buf, a_hi.off,
-                         d.hw_ifirst, d.hw_icount, ubo_off);
+                         d.hw_ifirst, d.hw_icount, ubo_off, d.hw_fast);
         } else {
             if (a_v.cpu == nullptr) continue;
             emit_draw(cmd, d.setup, it->second, a_v.buf, a_v.off, d.first, d.count);
@@ -3477,11 +3501,12 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
 
 void VkBackend::finish_flip() {
     if (frame_ % 180 == 0 && (frame_hw_draws_ > 0 || frame_hw_merged_ > 0)) {
-        std::fprintf(stderr, "[carmenPSP/perf] frame %llu: hw_draws=%u (merged %u prims), hw_verts=%u, ring_kb=%llu\n",
-                     static_cast<unsigned long long>(frame_), frame_hw_draws_, frame_hw_merged_, frame_hw_verts_,
-                     static_cast<unsigned long long>(cur().upload_used >> 10));
+        std::fprintf(stderr,
+                     "[carmenPSP/perf] frame %llu: hw_draws=%u (fast=%u, merged=%u), hw_verts=%u, rec=%zu, interp=%.2fms\n",
+                     static_cast<unsigned long long>(frame_), frame_hw_draws_, frame_hw_fast_, frame_hw_merged_,
+                     frame_hw_verts_, summaries_before_.size(), last_interp_ms_);
     }
-    frame_hw_draws_ = frame_hw_merged_ = frame_hw_verts_ = 0;
+    frame_hw_draws_ = frame_hw_fast_ = frame_hw_merged_ = frame_hw_verts_ = 0;
     ++frame_;
     last_flip_had_3d_ = frame_has_3d_;
     frame_has_3d_ = false;
@@ -4037,9 +4062,10 @@ void VkBackend::render_between(const RenderTarget &shown, const std::vector<Tape
             }
         }
     });
+    const double interp_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_calc).count();
+    last_interp_ms_ = interp_us * 0.001;
     if (live_->frame_pacing.active()) {
-        pacing_totals_.interpolation_vertices_us +=
-            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_calc).count();
+        pacing_totals_.interpolation_vertices_us += interp_us;
     }
 
     if (!staging_.empty() || has_hw_draws) {
@@ -4087,7 +4113,8 @@ void VkBackend::render_between(const RenderTarget &shown, const std::vector<Tape
                     const std::uint32_t ubo_off =
                         static_cast<std::uint32_t>(a_hu.off + static_cast<VkDeviceSize>(ranges_[i].hw_ubo_idx) * ubo_stride_);
                     emit_hw_draw(cmd, entry.setup, scratch_, a_hv.buf, a_hv.off, entry.hw_vfirst,
-                                 entry.hw_vcount, a_hi.buf, a_hi.off, entry.hw_ifirst, entry.hw_icount, ubo_off);
+                                 entry.hw_vcount, a_hi.buf, a_hi.off, entry.hw_ifirst, entry.hw_icount, ubo_off,
+                                 entry.hw_fast);
                 } else if (ranges_[i].count > 0 && a_v.cpu != nullptr) {
                     emit_draw(cmd, entry.setup, scratch_, a_v.buf, a_v.off, static_cast<std::uint32_t>(ranges_[i].first),
                               static_cast<std::uint32_t>(ranges_[i].count));
