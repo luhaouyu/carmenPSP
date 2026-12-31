@@ -22,8 +22,11 @@ mhf_target_warnings(mhf_psp_recomp)
 add_executable(mhf_recomp recomp/main.cpp)
 target_link_libraries(mhf_recomp PRIVATE mhf_psp_recomp)
 mhf_target_warnings(mhf_recomp)
+add_executable(carmenpsp::recomp ALIAS mhf_recomp)
+add_library(carmenpsp::tools ALIAS mhf_psp_tools)
 
 add_subdirectory(runtime)
+add_library(carmenpsp::runtime ALIAS mhf_psp_runtime)
 
 # Frame interpolation's matching (frontend/frame_matching.*): pure, so the tests use it without SDL.
 add_library(mhf_psp_interpolation STATIC frontend/frame_matching.cpp)
@@ -58,6 +61,7 @@ if(MHF_WITH_SDL)
     endif()
     add_library(mhf_psp_frontend STATIC frontend/psp_frontend.cpp frontend/gl_backend.cpp frontend/dialog_overlay.cpp
                 ${_mhf_frontend_vk})
+    add_library(carmenpsp::frontend ALIAS mhf_psp_frontend)
     target_include_directories(mhf_psp_frontend PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/frontend
                                PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/gpu)
     # mhf_overlay is public: psp_frontend.hpp takes the horn's song panel (overlay/song_panel.hpp).

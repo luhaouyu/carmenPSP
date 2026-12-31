@@ -140,6 +140,15 @@ public:
     bool activate_overlay(std::int32_t overlay_id);
     [[nodiscard]] const Program *active_overlay_at(std::uint32_t address) const noexcept;
 
+    // carmenPSP Universal Dynamic PRX AOT Overlays: statically recompiled freestanding C++ overlays keyed by
+    // (PSP module name, expected load base). Activated automatically by sceKernelLoadModule and deactivated on unload.
+    void add_prx_overlay(std::string module_name, std::uint32_t expected_base, const Program &overlay);
+    bool activate_prx_overlay(std::string_view module_name, std::uint32_t base_address);
+    void deactivate_prx_overlay_range(std::uint32_t start, std::uint32_t end);
+
+    // carmenPSP Host Intrinsics: API-level interception replacing guest function addresses with native host routines.
+    void register_intrinsic(std::uint32_t address, GuestFunction function);
+
     // Hooks called by generated code on entry to selected guest functions, and before the instruction of a region
     // map's call patch (registered under the patch's name).
     void register_hook(std::string name, HookFunction function);
@@ -253,6 +262,13 @@ private:
     std::vector<const Program *> active_overlays_;  // the overlays in memory now; none overlaps another
     std::uint32_t lowest_overlay_ = 0xFFFFFFFFu;   // the lowest address any overlay's code starts at
     std::unordered_map<std::int32_t, const Program *> overlays_;
+    struct PrxOverlayEntry {
+        std::string module_name;
+        std::uint32_t expected_base{};
+        const Program *program{};
+    };
+    std::vector<PrxOverlayEntry> prx_overlays_;
+    std::unordered_map<std::uint32_t, GuestFunction> intrinsics_;
     std::unordered_map<std::string, HookFunction> hooks_;
     const Program *main_program_ = nullptr; // the executable (add_program), for its call patches
     bool any_call_patches_ = false;

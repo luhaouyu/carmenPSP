@@ -507,6 +507,12 @@ std::uint32_t load_user_prx(Runtime &rt, std::vector<std::uint8_t> bytes, const 
             }
         }
 
+        // Activate a statically recompiled AOT PRX overlay if registered for (name, base); otherwise clear any stale
+        // overlay/cache entries occupying this memory range so dynamic PRXs reload cleanly.
+        if (!rt.activate_prx_overlay(mod.name, mod.base)) {
+            rt.deactivate_prx_overlay_range(mod.base, mod.base + mod.size);
+        }
+
         const int uid = mod.uid;
         std::fprintf(stderr,
                      "[prx] loaded '%s' (%s) uid=0x%X base=0x%08X size=0x%X start=0x%08X gp=0x%08X "
@@ -649,6 +655,7 @@ void UnloadModule(Runtime &rt, Context &ctx) {
     if (it != ms.modules.end()) {
         if (!it->second.is_hle_stub) {
             std::fprintf(stderr, "[prx] unloading '%s' uid=0x%X\n", it->second.name.c_str(), modid);
+            rt.deactivate_prx_overlay_range(it->second.base, it->second.base + it->second.size);
             rt.unregister_module_exports(modid);
             rt.unregister_dynamic_hle_range(it->second.base, it->second.base + it->second.size);
             if (it->second.mem_block_uid >= 0) k(rt).sysmem().free(it->second.mem_block_uid);

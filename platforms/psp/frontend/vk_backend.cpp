@@ -3575,6 +3575,7 @@ void VkBackend::finish_flip() {
     camera_ = kNoCamera;
     draw_uses_.clear();
     if (!interpolate_) {
+        last_interp_ms_ = 0.0;
         previous_.clear();
         prev_tape_hw_.clear();
         previous_cameras_.clear();

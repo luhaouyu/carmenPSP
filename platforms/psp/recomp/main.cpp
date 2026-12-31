@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <set>
+#include <unordered_map>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -33,7 +34,127 @@ void usage() {
     std::fprintf(stderr,
                  "usage: mhf_recomp --elf <file.elf> --out <dir> --name <identifier> [--parts N] [--nids nids.csv]\n"
                  "                  [--overlays overlays.toml] [--symbols symbols.toml --hook <name>...]\n"
-                 "                  [--list-imports]\n");
+                 "                  [--base <hex>] [--main-elf <eboot.elf>] [--imm-patch name@rva=imm16]\n"
+                 "                  [--no-registry] [--list-imports]\n");
+}
+
+// Collects all .lib.ent exports from a loaded PSP module into `out[library][nid] = target_addr`,
+// and optionally appends exported function addresses (including module_start/stop) to `exported_funcs`.
+std::size_t collect_module_exports(const psprecomp::GuestMemory &mem, const psprecomp::PspModuleInfo &mod,
+                                   std::unordered_map<std::string, std::unordered_map<std::uint32_t, std::uint32_t>> &out,
+                                   std::vector<std::uint32_t> *exported_funcs = nullptr) {
+    if (mod.ent_top == 0u || mod.ent_end <= mod.ent_top) return 0u;
+    std::size_t count = 0u;
+    std::uint32_t cursor = mod.ent_top;
+    while (cursor < mod.ent_end && mem.contains(cursor, 16u)) {
+        const std::uint32_t libname_ptr = mem.load32(cursor);
+        const std::uint8_t len_words = mem.load8(cursor + 8u);
+        const std::uint8_t vcount = mem.load8(cursor + 9u);
+        const std::uint16_t fcount = mem.load16(cursor + 10u);
+        const std::uint32_t table_ptr = mem.load32(cursor + 12u);
+        const std::uint32_t entry_bytes = std::max<std::uint32_t>(16u, static_cast<std::uint32_t>(len_words) * 4u);
+        if (entry_bytes == 0u || cursor + entry_bytes < cursor || cursor + entry_bytes > mod.ent_end) break;
+
+        if (table_ptr != 0u) {
+            const std::uint32_t total = static_cast<std::uint32_t>(fcount) + static_cast<std::uint32_t>(vcount);
+            if (total > 0u && mem.contains(table_ptr, static_cast<std::size_t>(total) * 8u)) {
+                const std::string libname = libname_ptr != 0u ? mem.read_c_string(libname_ptr, 128u) : std::string{};
+                for (std::uint32_t i = 0u; i < total; ++i) {
+                    const std::uint32_t nid = mem.load32(table_ptr + i * 4u);
+                    const std::uint32_t target = mem.load32(table_ptr + (total + i) * 4u);
+                    if (!libname.empty()) {
+                        out[libname][nid] = target;
+                        ++count;
+                    }
+                    if (exported_funcs != nullptr && i < fcount && target != 0u) {
+                        exported_funcs->push_back(target);
+                    }
+                }
+            }
+        }
+        cursor += entry_bytes;
+    }
+    return count;
+}
+
+// Applies PSP PRX variable import relocations (vstub) against main-module exports, matching hle_misc.cpp::link_var_imports.
+std::uint32_t link_prx_var_imports(
+    psprecomp::GuestMemory &mem, const psprecomp::PspModuleInfo &mod,
+    const std::unordered_map<std::string, std::unordered_map<std::uint32_t, std::uint32_t>> &exports,
+    std::uint32_t &unresolved_vars) {
+    if (mod.stub_top == 0u || mod.stub_end <= mod.stub_top) return 0u;
+    std::uint32_t linked_sites = 0u;
+    std::uint32_t cursor = mod.stub_top;
+    while (cursor < mod.stub_end && mem.contains(cursor, 20u)) {
+        const std::uint32_t libname_ptr = mem.load32(cursor);
+        const std::uint8_t len_words = mem.load8(cursor + 8u);
+        const std::uint8_t vstub_count = mem.load8(cursor + 9u);
+        const std::uint32_t table_bytes = std::max<std::uint32_t>(20u, static_cast<std::uint32_t>(len_words) * 4u);
+        if (table_bytes == 0u || cursor + table_bytes < cursor || cursor + table_bytes > mod.stub_end) break;
+
+        if (vstub_count > 0u && len_words >= 6u && mem.contains(cursor + 20u, 4u)) {
+            const std::string library = libname_ptr != 0u ? mem.read_c_string(libname_ptr, 128u) : std::string{};
+            const std::uint32_t vstub_table = mem.load32(cursor + 20u);
+            if (vstub_table != 0u && mem.contains(vstub_table, static_cast<std::size_t>(vstub_count) * 8u)) {
+                for (std::uint8_t v = 0u; v < vstub_count; ++v) {
+                    const std::uint32_t list_addr = mem.load32(vstub_table + static_cast<std::uint32_t>(v) * 8u);
+                    const std::uint32_t nid = mem.load32(vstub_table + static_cast<std::uint32_t>(v) * 8u + 4u);
+                    const auto lib_it = exports.find(library);
+                    if (lib_it == exports.end() || !lib_it->second.contains(nid)) {
+                        ++unresolved_vars;
+                        continue;
+                    }
+                    if (list_addr == 0u) continue;
+                    const std::uint32_t val_add = lib_it->second.at(nid);
+                    struct VarRel {
+                        std::uint32_t type;
+                        std::uint32_t addr;
+                        std::uint32_t orig;
+                    };
+                    std::vector<VarRel> rels;
+                    for (std::uint32_t p = list_addr; mem.contains(p, 4u); p += 4u) {
+                        const std::uint32_t raw = mem.load32(p);
+                        if (raw == 0u) break;
+                        const std::uint32_t rtype = raw >> 26u;
+                        const std::uint32_t addr = (raw & 0x03FFFFFFu) << 2u;
+                        if (!mem.contains(addr, 4u)) continue;
+                        rels.push_back({rtype, addr, mem.load32(addr)});
+                    }
+                    for (std::size_t i = 0; i < rels.size(); ++i) {
+                        std::uint32_t op = rels[i].orig;
+                        if (rels[i].type == 2u) {
+                            op += val_add;
+                        } else if (rels[i].type == 4u) {
+                            op = (op & 0xFC000000u) | (((op & 0x03FFFFFFu) + (val_add >> 2u)) & 0x03FFFFFFu);
+                        } else if (rels[i].type == 5u) {
+                            std::int16_t low = 0;
+                            for (std::size_t j = i + 1; j < rels.size(); ++j) {
+                                if (rels[j].type == 6u) {
+                                    low = static_cast<std::int16_t>(rels[j].orig & 0xFFFFu);
+                                    break;
+                                }
+                            }
+                            const std::uint32_t full = ((op & 0xFFFFu) << 16u) +
+                                                       static_cast<std::uint32_t>(static_cast<std::int32_t>(low)) +
+                                                       val_add;
+                            const auto signed_lo = static_cast<std::int16_t>(full & 0xFFFFu);
+                            const std::uint32_t hi =
+                                ((full - static_cast<std::uint32_t>(static_cast<std::int32_t>(signed_lo))) >> 16u) & 0xFFFFu;
+                            op = (op & 0xFFFF0000u) | hi;
+                        } else if (rels[i].type == 6u) {
+                            op = (op & 0xFFFF0000u) | ((op + val_add) & 0xFFFFu);
+                        } else {
+                            continue;
+                        }
+                        mem.store32(rels[i].addr, op);
+                        ++linked_sites;
+                    }
+                }
+            }
+        }
+        cursor += table_bytes;
+    }
+    return linked_sites;
 }
 
 constexpr std::uint32_t kShfAlloc = 0x2u;
@@ -150,8 +271,16 @@ void report(const std::string &name, const ProgramInput &input, const Analysis &
 } // namespace
 
 int main(int argc, char **argv) {
-    fs::path elf_path, out_dir, nids_path, overlays_path, symbols_path;
+    fs::path elf_path, main_elf_path, out_dir, nids_path, overlays_path, symbols_path;
     std::vector<std::string> hook_names;
+    struct CliImmPatch {
+        std::string name;
+        std::uint32_t rva{};
+        std::uint16_t imm{};
+    };
+    std::vector<CliImmPatch> cli_imm_patches;
+    std::optional<std::uint32_t> explicit_base;
+    bool no_registry = false;
     std::string name;
     std::size_t parts = 8;
     bool list_imports = false;
@@ -165,6 +294,22 @@ int main(int argc, char **argv) {
             return argv[++i];
         };
         if (arg == "--elf") elf_path = value();
+        else if (arg == "--main-elf") main_elf_path = value();
+        else if (arg == "--base") explicit_base = static_cast<std::uint32_t>(std::stoul(value(), nullptr, 0));
+        else if (arg == "--imm-patch") {
+            const std::string spec = value();
+            const auto at = spec.find('@');
+            const auto eq = spec.find('=');
+            if (at == std::string::npos || eq == std::string::npos || eq <= at + 1) {
+                std::fprintf(stderr, "error: --imm-patch expects name@rva=imm16\n");
+                return 2;
+            }
+            CliImmPatch p;
+            p.name = spec.substr(0, at);
+            p.rva = static_cast<std::uint32_t>(std::stoul(spec.substr(at + 1, eq - at - 1), nullptr, 0));
+            p.imm = static_cast<std::uint16_t>(std::stoul(spec.substr(eq + 1), nullptr, 0));
+            cli_imm_patches.push_back(std::move(p));
+        } else if (arg == "--no-registry") no_registry = true;
         else if (arg == "--out") out_dir = value();
         else if (arg == "--name") name = value();
         else if (arg == "--parts") parts = std::stoul(value());
@@ -185,8 +330,25 @@ int main(int argc, char **argv) {
 
     try {
         const auto elf = psprecomp::Elf32Image::from_file(elf_path);
-        const std::uint32_t load_base = elf.is_psp_prx() ? psprecomp::kDefaultPspUserLoadBase : 0u;
+        const std::uint32_t load_base =
+            explicit_base.has_value() ? *explicit_base
+                                      : (elf.is_psp_prx() ? psprecomp::kDefaultPspUserLoadBase : 0u);
         psprecomp::GuestMemory memory;
+
+        // If recompiling a dynamic PRX overlay against a main module EBOOT, load main first to collect its exports.
+        std::unordered_map<std::string, std::unordered_map<std::uint32_t, std::uint32_t>> main_exports;
+        if (!main_elf_path.empty()) {
+            const auto main_elf = psprecomp::Elf32Image::from_file(main_elf_path);
+            const std::uint32_t main_base = main_elf.is_psp_prx() ? psprecomp::kDefaultPspUserLoadBase : 0u;
+            if (main_elf.is_psp_prx()) (void)main_elf.load_and_relocate(memory, main_base);
+            else main_elf.load_into(memory, 0u);
+            if (const auto main_mod = main_elf.find_module_info(memory, main_base)) {
+                const std::size_t n_exp = collect_module_exports(memory, *main_mod, main_exports);
+                std::fprintf(stderr, "info: loaded main ELF '%s' exports (%zu entries)\n",
+                             main_mod->name.c_str(), n_exp);
+            }
+        }
+
         if (elf.is_psp_prx()) {
             const auto stats = elf.load_and_relocate(memory, load_base);
             std::fprintf(stderr, "info: relocated PRX at 0x%08X (%u relocations, %u unsupported, %u invalid)\n",
@@ -200,8 +362,15 @@ int main(int argc, char **argv) {
             return 1;
         }
 
+        if (!main_exports.empty()) {
+            std::uint32_t unres_vars = 0u;
+            const std::uint32_t linked_vars = link_prx_var_imports(memory, *module, main_exports, unres_vars);
+            std::fprintf(stderr, "info: linked %u PRX var-sites (%u unresolved)\n", linked_vars, unres_vars);
+        }
+
         ProgramInput input;
         input.memory = &memory;
+        std::uint32_t stub_code_end = 0u;
         for (const auto &s : elf.sections()) {
             if ((s.flags & kShfAlloc) == 0 || s.size == 0 || (!elf.is_psp_prx() && s.address == 0)) {
                 continue;
@@ -210,15 +379,36 @@ int main(int argc, char **argv) {
             if ((s.flags & kShfExec) != 0) {
                 if (s.name != ".sceStub.text") {
                     input.code.push_back({addr, addr + s.size});
+                } else {
+                    stub_code_end = std::max(stub_code_end, addr + s.size);
                 }
             } else if (s.type != kShtNobits) {
                 input.data.push_back({addr, addr + s.size});
             }
         }
+        std::uint32_t resolved_guest_stubs = 0u;
         for (const auto &imp : elf.scan_imports(memory, *module)) {
+            if (!main_exports.empty()) {
+                const auto lib_it = main_exports.find(imp.library);
+                if (lib_it != main_exports.end()) {
+                    if (const auto nid_it = lib_it->second.find(imp.nid); nid_it != lib_it->second.end()) {
+                        input.resolved_stubs[imp.stub_address] = nid_it->second;
+                        ++resolved_guest_stubs;
+                        continue;
+                    }
+                }
+            }
             input.imports.push_back({imp.library, imp.nid, imp.stub_address});
         }
+        if (resolved_guest_stubs > 0u) {
+            std::fprintf(stderr, "info: resolved %u PRX guest import stubs -> main module AOT calls\n",
+                         resolved_guest_stubs);
+        }
         input.extra_entries.push_back(elf.runtime_entry(load_base));
+        if (explicit_base.has_value()) {
+            std::unordered_map<std::string, std::unordered_map<std::uint32_t, std::uint32_t>> own_exports;
+            collect_module_exports(memory, *module, own_exports, &input.extra_entries);
+        }
         if (elf.is_psp_prx()) {
             for (const auto &site : elf.relocation_sites(load_base)) {
                 if (site.type == 2u) {
@@ -228,6 +418,21 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+            if (explicit_base.has_value()) {
+                // Seed standard MIPS stack-frame prologues following returns so PRX callbacks/vtables reach ~99% AOT.
+                for (const auto &range : input.code) {
+                    for (std::uint32_t a = range.start + 8u; a + 4u <= range.end; a += 4u) {
+                        const std::uint32_t w = memory.load32(a);
+                        const std::uint32_t prev2 = memory.load32(a - 8u);
+                        if ((w & 0xFFFF8000u) == 0x27BD8000u && (prev2 == 0x03E00008u || (prev2 >> 26u) == 2u)) {
+                            input.weak_entries.push_back(a);
+                        }
+                    }
+                }
+            }
+        }
+        for (const auto &p : cli_imm_patches) {
+            input.patches[load_base + p.rva] = InstructionPatch{p.name, InstructionPatch::Kind::Immediate, p.imm};
         }
 
         if (list_imports) {
@@ -410,10 +615,10 @@ int main(int argc, char **argv) {
         options.gp = module->gp;
         options.parts = parts;
         options.code_start = input.code.empty() ? 0u : input.code.front().start;
-        options.code_end = input.code.empty() ? 0u : input.code.back().end;
+        options.code_end = std::max(input.code.empty() ? 0u : input.code.back().end, stub_code_end);
         const auto result = emit_program(input, analysis, options, out_dir);
         std::set<fs::path> produced(result.files.begin(), result.files.end());
-        produced.insert(out_dir / (name + "_programs.cpp"));
+        if (!no_registry) produced.insert(out_dir / (name + "_programs.cpp"));
         report(name, input, analysis, result);
 
         std::vector<std::string> names{name};
@@ -437,27 +642,29 @@ int main(int argc, char **argv) {
             if (std::getenv("MHF_RECOMP_VERBOSE") != nullptr) report(o.identifier, o.input, overlay_analysis, r);
             names.push_back(o.identifier);
         }
-        if (!overlays.empty()) {
+        if (!no_registry) {
             emit_registry(name, names, out_dir);
+        }
+        if (!overlays.empty()) {
             std::printf("overlays: %zu modules, %zu functions, %zu instructions, coverage %.1f%%, %zu unresolved jumps\n",
                         overlays.size(), totals.functions, totals.instructions,
                         totals.code_words != 0 ? 100.0 * static_cast<double>(totals.covered) /
                                                      static_cast<double>(totals.code_words)
                                                : 0.0,
                         totals.unresolved);
-        } else {
-            emit_registry(name, names, out_dir);
         }
         if (!symbols_path.empty()) {
             produced.insert(emit_region_data(name, region_data, out_dir));
         }
-        // Remove sources left over from earlier runs (a module that now has fewer parts, a renamed overlay), which
-        // would otherwise be picked up by the build.
-        for (const auto &entry : fs::directory_iterator(out_dir)) {
-            const auto ext = entry.path().extension();
-            const auto stem = entry.path().filename().string();
-            if ((ext == ".cpp" || ext == ".hpp") && stem.rfind(name, 0) == 0 && !produced.contains(entry.path())) {
-                fs::remove(entry.path());
+        if (!no_registry) {
+            // Remove sources left over from earlier runs (a module that now has fewer parts, a renamed overlay), which
+            // would otherwise be picked up by the build.
+            for (const auto &entry : fs::directory_iterator(out_dir)) {
+                const auto ext = entry.path().extension();
+                const auto stem = entry.path().filename().string();
+                if ((ext == ".cpp" || ext == ".hpp") && stem.rfind(name, 0) == 0 && !produced.contains(entry.path())) {
+                    fs::remove(entry.path());
+                }
             }
         }
         return 0;

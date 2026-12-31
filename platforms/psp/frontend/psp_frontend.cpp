@@ -2505,7 +2505,7 @@ void Frontend::set_external_config(int render_scale, int target_fps, bool widesc
                                    int master_volume, bool muted) {
     if (!impl_) return;
     impl_->live.scale.store(std::clamp(render_scale, 1, 6), std::memory_order_relaxed);
-    impl_->live.fps.store(60, std::memory_order_relaxed); // 60 FPS only
+    impl_->live.fps.store(std::clamp(target_fps, 30, 120), std::memory_order_relaxed);
     impl_->live.widescreen.store(widescreen, std::memory_order_relaxed);
     TextureFilter tf = TextureFilter::Auto;
     if (texture_filter == 1) tf = TextureFilter::Linear;

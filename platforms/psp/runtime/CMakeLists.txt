@@ -27,6 +27,7 @@ add_library(mhf_psp_runtime STATIC
     src/hle_thread.cpp
     src/interpreter.cpp
     src/interpreter_vfpu.cpp
+    src/intrinsics.cpp
     src/kernel.cpp
     src/profiler.cpp
     src/runtime.cpp

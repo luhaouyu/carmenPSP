@@ -147,6 +147,9 @@ private:
 
     // Transfer that leaves the current function at `target` (tail position: the caller returns right after).
     [[nodiscard]] std::string call_expression(std::uint32_t target) const {
+        if (const auto sit = input_.resolved_stubs.find(target); sit != input_.resolved_stubs.end()) {
+            return "abi::call(rt, ctx, " + hex32(sit->second) + "u)";
+        }
         if (const auto it = analysis_.import_by_stub.find(target); it != analysis_.import_by_stub.end()) {
             return "abi::call_import(rt, ctx, kImports[" + std::to_string(it->second) + "])";
         }
@@ -452,6 +455,12 @@ EmitResult emit_program(const ProgramInput &input, const Analysis &analysis, con
         table << "void imp_" << i << "(Runtime &rt, Context &ctx) { abi::call_import(rt, ctx, kImports[" << i
               << "]); }\n";
     }
+    std::size_t rstub_idx = 0;
+    for (const auto &[stub_addr, target_addr] : input.resolved_stubs) {
+        (void)stub_addr;
+        table << "void rstub_" << rstub_idx++ << "(Runtime &rt, Context &ctx) { abi::call(rt, ctx, "
+              << hex32(target_addr) << "u); }\n";
+    }
     table << "\nconst FunctionEntry kFunctions[] = {\n";
     // Import stubs and functions in one address-sorted table.
     std::map<std::uint32_t, std::string> all;
@@ -460,6 +469,11 @@ EmitResult emit_program(const ProgramInput &input, const Analysis &analysis, con
     }
     for (std::size_t i = 0; i < input.imports.size(); ++i) {
         all.emplace(input.imports[i].address, "imp_" + std::to_string(i));
+    }
+    rstub_idx = 0;
+    for (const auto &[stub_addr, target_addr] : input.resolved_stubs) {
+        (void)target_addr;
+        all.emplace(stub_addr, "rstub_" + std::to_string(rstub_idx++));
     }
     for (const auto &[address, name] : all) {
         table << "    {" << hex32(address) << "u, &" << name << "},\n";
@@ -627,6 +641,7 @@ std::string patch_mismatch(const DecodedInstruction &d, const InstructionPatch &
         switch (d.kind) {
         case OpcodeKind::Addiu: case OpcodeKind::Slti: case OpcodeKind::Sltiu:
         case OpcodeKind::Andi: case OpcodeKind::Ori: case OpcodeKind::Xori:
+        case OpcodeKind::Lui:
             return {};
         default:
             return "not an instruction with an immediate operand (" + d.mnemonic + ")";

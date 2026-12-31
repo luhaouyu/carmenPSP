@@ -7,6 +7,7 @@
 #include "jni_bridge.hpp"
 
 #include "mhf/psp/generated.hpp"
+#include "mhf/psp/intrinsics.hpp"
 #include "mhf/psp/runtime.hpp"
 #include "iso9660.hpp"
 #include "host/keymap.hpp"
@@ -37,6 +38,8 @@
 
 namespace mhf::psp::generated {
 std::span<const Program *const> geb_programs();
+const Program &geb_prx_base_program();
+const Program &geb_prx_field_program();
 }
 
 namespace {
@@ -143,6 +146,17 @@ int main(int argc, char **argv) {
         mhf::psp::Runtime rt(opts);
         rt.add_hle(geb::extra_hle_functions());
         rt.load_elf_bytes(std::move(elf_bytes), "EBOOT.BIN");
+        mhf::psp::intrinsics::install_exported_libc_intrinsics(rt);
+
+        if (opts.native_60fps) {
+            rt.enable_patch("native_60fps");
+        }
+        const char *env_aot_prx = std::getenv("CARMEN_AOT_PRX");
+        if (env_aot_prx == nullptr || env_aot_prx[0] != '0') {
+            rt.add_prx_overlay("god_g999_Base", 0x08B9A600u, mhf::psp::generated::geb_prx_base_program());
+            rt.add_prx_overlay("god_g000_Field", 0x08B9A600u, mhf::psp::generated::geb_prx_field_program());
+            log_line("Registered AOT native PRX overlays: god_g999_Base (97.8%), god_g000_Field (99.6%)");
+        }
 
         const auto programs = mhf::psp::generated::geb_programs();
         if (programs.empty() || programs[0] == nullptr) {

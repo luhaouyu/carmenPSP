@@ -63,6 +63,8 @@ struct ProgramInput {
     std::vector<CodeRange> code;               // executable ranges (import stubs excluded)
     std::vector<CodeRange> data;               // ranges scanned for code pointers
     std::vector<ImportStub> imports;
+    // carmenPSP PRX AOT overlays: import stubs that resolve to guest exports in the main module (stub -> target addr).
+    std::map<std::uint32_t, std::uint32_t> resolved_stubs;
     std::vector<std::uint32_t> extra_entries;  // entry point, exports, known callbacks, calls from other modules
     // Possible entries reported by other modules (calls into a shared overlay region): promoted like code pointers,
     // only when they do not land inside a known body.

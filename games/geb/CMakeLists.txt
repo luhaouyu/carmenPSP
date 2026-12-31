@@ -11,9 +11,9 @@ add_library(geb_generated STATIC ${geb_generated_sources})
 target_include_directories(geb_generated PRIVATE "${GEB_GENERATED_DIR}")
 target_link_libraries(geb_generated PRIVATE mhf_psp_runtime)
 if(MSVC)
-    target_compile_options(geb_generated PRIVATE /w /bigobj /O1)
+    target_compile_options(geb_generated PRIVATE /w /bigobj /O2)
 else()
-    target_compile_options(geb_generated PRIVATE -w -O1)
+    target_compile_options(geb_generated PRIVATE -w -O2)
 endif()
 
 mhf_add_game_program(godseaterburst

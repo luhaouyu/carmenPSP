@@ -427,6 +427,21 @@ struct Interpreter {
 
 std::uint32_t interpreter_last_backward_branch() { return g_last_backward.load(std::memory_order_relaxed); }
 
+void interpreter_invalidate_range(std::uint32_t start, std::uint32_t end) {
+    const std::uint32_t lo = start & 0x3FFFFFFFu;
+    const std::uint32_t hi = end & 0x3FFFFFFFu;
+    for (auto &ce : g_call_cache) {
+        if (ce.state != 0u && ce.target >= lo && ce.target < hi) {
+            ce = CallCacheEntry{};
+        }
+    }
+    if (!g_icache.empty()) {
+        for (auto &fi : g_icache) {
+            if (fi.pc >= lo && fi.pc < hi) fi.pc = 0xFFFFFFFFu;
+        }
+    }
+}
+
 void interpret_call(Runtime &rt, Context &ctx, std::uint32_t address) {
     std::uint32_t &seen_slot = g_seen_fast[(address >> 2u) & (kSeenSlots - 1u)];
     if (seen_slot != address) [[unlikely]] {

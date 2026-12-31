@@ -44,8 +44,16 @@ void KernelMemcpy(Runtime &rt, Context &ctx) {
     const std::uint32_t src = arg(ctx, 1);
     const std::uint32_t sz = arg(ctx, 2);
     auto &mem = rt.memory();
-    for (std::uint32_t i = 0; i < sz; ++i) {
-        mem.store8(dst + i, mem.load8(src + i));
+    if (sz > 0u) {
+        std::uint8_t *dp = mem.raw_pointer(dst, sz);
+        const std::uint8_t *sp = mem.raw_pointer(src, sz);
+        if (dp != nullptr && sp != nullptr) {
+            std::memmove(dp, sp, sz);
+        } else {
+            for (std::uint32_t i = 0; i < sz; ++i) {
+                mem.store8(dst + i, mem.load8(src + i));
+            }
+        }
     }
     ret(ctx, dst);
 }

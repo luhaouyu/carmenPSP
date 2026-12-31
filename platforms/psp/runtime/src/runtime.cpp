@@ -129,8 +129,51 @@ bool Runtime::activate_overlay(std::int32_t overlay_id) {
         return p->code_start < overlay->code_end && overlay->code_start < p->code_end;
     });
     active_overlays_.push_back(overlay);
+    interpreter_invalidate_range(overlay->code_start, overlay->code_end);
     ++overlay_activations_;
     return true;
+}
+
+void Runtime::add_prx_overlay(std::string module_name, std::uint32_t expected_base, const Program &overlay) {
+    any_call_patches_ = any_call_patches_ || !overlay.call_patches.empty();
+    prx_overlays_.push_back({std::move(module_name), expected_base, &overlay});
+    lowest_overlay_ = std::min(lowest_overlay_, overlay.code_start);
+}
+
+bool Runtime::activate_prx_overlay(std::string_view module_name, std::uint32_t base_address) {
+    for (const auto &entry : prx_overlays_) {
+        if (entry.program == nullptr) continue;
+        if (entry.module_name == module_name && entry.expected_base == base_address) {
+            const Program *overlay = entry.program;
+            std::erase_if(active_overlays_, [&](const Program *p) {
+                return p->code_start < overlay->code_end && overlay->code_start < p->code_end;
+            });
+            active_overlays_.push_back(overlay);
+            interpreter_invalidate_range(overlay->code_start, overlay->code_end);
+            ++overlay_activations_;
+            std::fprintf(stderr,
+                         "[carmenPSP/aot-prx] activated native AOT overlay '%s' at 0x%08X (%zu native functions)\n",
+                         entry.module_name.c_str(), base_address, overlay->functions.size());
+            return true;
+        }
+    }
+    return false;
+}
+
+void Runtime::deactivate_prx_overlay_range(std::uint32_t start, std::uint32_t end) {
+    const std::uint32_t lo = start & 0x3FFFFFFFu;
+    const std::uint32_t hi = end & 0x3FFFFFFFu;
+    std::erase_if(active_overlays_, [&](const Program *p) {
+        return p->code_start < hi && lo < p->code_end;
+    });
+    interpreter_invalidate_range(lo, hi);
+}
+
+void Runtime::register_intrinsic(std::uint32_t address, GuestFunction function) {
+    const std::uint32_t a = address & 0x3FFFFFFFu;
+    if (function == nullptr) return;
+    intrinsics_[a] = function;
+    interpreter_invalidate_range(a, a + 4u);
 }
 
 const Program *Runtime::active_overlay_at(std::uint32_t address) const noexcept {
@@ -397,6 +440,11 @@ GuestFunction find_in(std::span<const FunctionEntry> table, std::uint32_t addres
 } // namespace
 
 GuestFunction Runtime::lookup(std::uint32_t address) const noexcept {
+    if (!intrinsics_.empty()) {
+        if (const auto it = intrinsics_.find(address); it != intrinsics_.end()) {
+            return it->second;
+        }
+    }
     if (address >= lowest_overlay_) {
         const Program *overlay = active_overlay_at(address);
         return overlay != nullptr ? find_in(overlay->functions, address) : nullptr;
