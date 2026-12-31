@@ -20,7 +20,7 @@ std::size_t iso_cache_blocks() {
         if (mb <= 0) return 0;
         return static_cast<std::size_t>(mb) * (1u << 20) / kBlockSize;
     }
-    return 8u * (1u << 20) / kBlockSize; // 8 MB default
+    return 16u * (1u << 20) / kBlockSize; // 16 MB default LRU disc cache
 }
 
 bool iso_cache_verify() {
@@ -143,7 +143,9 @@ std::vector<std::uint8_t> IsoImage::read_cached(std::uint64_t offset, std::size_
             if (!file_) throw std::runtime_error("I/O error while reading the image");
             cache_lru_.push_front(Block{index, std::move(data), 0});
             Block &fresh = cache_lru_.front();
-            fresh.hash = XXH64(fresh.data.data(), fresh.data.size(), 0);
+            if (iso_cache_verify()) {
+                fresh.hash = XXH64(fresh.data.data(), fresh.data.size(), 0);
+            }
             cache_index_[index] = cache_lru_.begin();
             while (cache_lru_.size() > cache_capacity_) {
                 cache_index_.erase(cache_lru_.back().index);

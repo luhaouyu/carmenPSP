@@ -960,6 +960,7 @@ private:
         std::uint64_t checked_clut{~0ull};
         std::uint64_t last_use{};
         std::uint32_t width{}, height{};
+        std::uint32_t stable_frames{};
         std::uint64_t bytes{};
     };
 
@@ -1227,6 +1228,19 @@ private:
         const char *e = std::getenv("CARMEN_HW_TL");
         return e == nullptr || e[0] != '0';
     }()};
+    const bool vram_readback_enabled_{[] {
+        const char *e = std::getenv("CARMEN_VRAM_READBACK");
+#if defined(__ANDROID__)
+        return e != nullptr && e[0] == '1';
+#else
+        return e == nullptr || e[0] != '0';
+#endif
+    }()};
+    const bool lazy_tex_enabled_{[] {
+        const char *e = std::getenv("CARMEN_LAZY_TEX");
+        return e == nullptr || e[0] != '0';
+    }()};
+    float active_aniso_{1.0f};
 
     // Active render pass & Vulkan state deduplication tracking
     bool in_render_pass_{false};
@@ -1424,6 +1438,13 @@ bool VkBackend::init() {
     use_push_descriptors_ = c_.has_push_descriptor && api_.vkCmdPushDescriptorSetKHR != nullptr;
 
     // 8 static samplers: (nearest | linear) x (repeat | clamp_s) x (repeat | clamp_t).
+    // Enable 4x hardware anisotropic filtering on linear samplers when supported (CARMEN_ANISO=0..16, default 4).
+    float want_aniso = 4.0f;
+    if (const char *e = std::getenv("CARMEN_ANISO"); e != nullptr && e[0] != '\0') {
+        want_aniso = static_cast<float>(std::atof(e));
+    }
+    const bool can_aniso = c_.features.samplerAnisotropy == VK_TRUE && want_aniso > 1.0f;
+    active_aniso_ = can_aniso ? std::min(want_aniso, c_.properties.limits.maxSamplerAnisotropy) : 1.0f;
     for (int i = 0; i < 8; ++i) {
         const bool linear = (i & 4) != 0;
         const bool clamp_s = (i & 2) != 0;
@@ -1434,6 +1455,8 @@ bool VkBackend::init() {
         si.addressModeU = clamp_s ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
         si.addressModeV = clamp_t ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
         si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.anisotropyEnable = (linear && can_aniso) ? VK_TRUE : VK_FALSE;
+        si.maxAnisotropy = (linear && can_aniso) ? active_aniso_ : 1.0f;
         si.maxLod = 1.0f;
         if (!vk::check(api_.vkCreateSampler(dev_, &si, nullptr, &samplers_[static_cast<std::size_t>(i)]), "vkCreateSampler (GE)")) {
             return false;
@@ -1653,11 +1676,12 @@ bool VkBackend::init() {
 
     std::fprintf(stderr,
                  "[carmenPSP/vulkan] GE backend ready: scale %dx, target %d fps, depth %s, pushDescriptors=%d, "
-                 "EarlyZ-FP16=1, hwCull=%d, hwTL=%d (uboStride=%llu), texBudget=%llu MB\n",
+                 "EarlyZ-FP16=1, hwCull=%d, hwTL=%d (uboStride=%llu), aniso=%.0fx, vramReadback=%d, lazyTex=%d, "
+                 "texBudget=%llu MB\n",
                  scale_, factor_ * 30, c_.depth_format == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
                  use_push_descriptors_ ? 1 : 0, hw_cull_enabled_ ? 1 : 0, hw_tl_enabled_ ? 1 : 0,
-                 static_cast<unsigned long long>(ubo_stride_),
-                 static_cast<unsigned long long>(texture_budget_bytes_ >> 20));
+                 static_cast<unsigned long long>(ubo_stride_), active_aniso_, vram_readback_enabled_ ? 1 : 0,
+                 lazy_tex_enabled_ ? 1 : 0, static_cast<unsigned long long>(texture_budget_bytes_ >> 20));
     return true;
 }
 
@@ -2611,8 +2635,13 @@ std::uint64_t VkBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
 
     CachedTexture &t = textures_[key];
     t.last_use = frame_;
-    const bool stale = t.img.image == VK_NULL_HANDLE || t.checked_frame != frame_ ||
-                       (indexed && palette == 0 && t.checked_clut != ge.clut_generation());
+    const bool in_vram = (info.address & 0x0F000000u) == 0x04000000u;
+    const bool clut_changed = indexed && palette == 0 && t.checked_clut != ge.clut_generation();
+    // Adaptive lazy texture verification: VRAM textures and recently-mutated textures verify every frame; static
+    // main-RAM textures stable for >= 8 frames stagger verification every 4th frame (zero spike frames, ~4x less hash work).
+    const bool due_recheck =
+        !lazy_tex_enabled_ || in_vram || t.stable_frames < 8u || (((frame_ + (key >> 4u)) & 3u) == 0u);
+    const bool stale = t.img.image == VK_NULL_HANDLE || clut_changed || (t.checked_frame != frame_ && due_recheck);
     if (stale) {
         std::uint64_t texels = 0;
         const std::uint64_t hash = ge.texture_hash(&texels, palette == 0);
@@ -2622,6 +2651,7 @@ std::uint64_t VkBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
         t.hash = hash;
         t.texels = texels;
         if (t.img.image == VK_NULL_HANDLE || changed) {
+            t.stable_frames = 0u;
             submit_pending();
             const std::uint32_t tw = std::max(1u, info.width), th = std::max(1u, info.height);
             pixels_.resize(static_cast<std::size_t>(tw) * th);
@@ -2644,6 +2674,8 @@ std::uint64_t VkBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
             t.width = tw;
             t.height = th;
             t.bytes = byte_count;
+        } else if (t.stable_frames < 1000u) {
+            ++t.stable_frames;
         }
     }
     return t.img.id;
@@ -3232,6 +3264,7 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t, std::uint32_t s
 }
 
 void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
+    if (!vram_readback_enabled_) return;
     constexpr std::uint32_t kW = 480, kH = 272;
     if (pending_readback_.active) {
         const FrameSlot &f = frames_[static_cast<std::size_t>(pending_readback_.slot)];
@@ -3556,11 +3589,11 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
 }
 
 void VkBackend::finish_flip() {
-    if (frame_ % 180 == 0 && (frame_hw_draws_ > 0 || frame_hw_merged_ > 0)) {
+    if (frame_ > 0 && frame_ % 180 == 0) {
         std::fprintf(stderr,
-                     "[carmenPSP/perf] frame %llu: hw_draws=%u (fast=%u, merged=%u), hw_verts=%u, rec=%zu, interp=%.2fms\n",
+                     "[carmenPSP/perf] frame %llu: hw_draws=%u (fast=%u, merged=%u), hw_verts=%u, rec=%zu, interp=%.2fms, factor=%d\n",
                      static_cast<unsigned long long>(frame_), frame_hw_draws_, frame_hw_fast_, frame_hw_merged_,
-                     frame_hw_verts_, summaries_before_.size(), last_interp_ms_);
+                     frame_hw_verts_, summaries_before_.size(), last_interp_ms_, factor_);
     }
     frame_hw_draws_ = frame_hw_fast_ = frame_hw_merged_ = frame_hw_verts_ = 0;
     ++frame_;
