@@ -726,17 +726,35 @@ public:
         // Select ultra-light draw_hw_fast.vert when 0 bones, unlit, and standard UV (max Mali-G57 occupancy).
         const bool is_fast_vs = (ubo.hw_flags[0] == 0u) && ((ubo.hw_flags[1] & (1u | (3u << 8u))) == 0u);
 
-        if (interpolate_) {
-            const bool merge_tape =
-                !tape_.empty() && tape_.back().is_hw &&
-                (continuation ||
-                 (tape_.back().hw_ubo_gen == ubo_gen &&
-                  tape_.back().setup.target == setup_.target &&
-                  tape_.back().setup.texture_id == setup_.texture_id &&
-                  tape_.back().setup.cullable == setup_.cullable &&
-                  tape_.back().setup.key == setup_.key));
-            if (merge_tape) {
+        // Single-buffer zero-duplicate HW T&L path:
+        // When interpolate_ is active, write vertices/indices/UBOs ONCE into tape_hw_ and let submit_pending()
+        // upload directly from tape_hw_[pending_hw_*start_..] — cuts CPU vertex/index copies in HALF!
+        HwArena &arena = interpolate_ ? tape_hw_ : pending_hw_arena_;
+        const bool merge_pending =
+            !pending_.empty() && pending_.back().is_hw &&
+            (continuation ||
+             (pending_.back().hw_ubo_gen == ubo_gen &&
+              pending_.back().setup.target == setup_.target &&
+              pending_.back().setup.texture_id == setup_.texture_id &&
+              pending_.back().setup.cullable == setup_.cullable &&
+              pending_.back().setup.key == setup_.key));
+
+        if (merge_pending) {
+            ++frame_hw_merged_;
+            PendingDraw &pd = pending_.back();
+            const std::uint32_t vbase = pd.hw_vcount;
+            arena.verts.insert(arena.verts.end(), verts, verts + vert_count);
+            frame_hw_verts_ += static_cast<std::uint32_t>(vert_count);
+            const std::size_t old_isize = arena.indices.size();
+            arena.indices.resize(old_isize + index_count);
+            std::uint32_t *dst_i = arena.indices.data() + old_isize;
+            for (std::size_t k = 0; k < index_count; ++k) dst_i[k] = indices[k] + vbase;
+            pd.hw_vcount += static_cast<std::uint32_t>(vert_count);
+            pd.hw_icount += static_cast<std::uint32_t>(index_count);
+            if (interpolate_ && !tape_.empty() && tape_.back().is_hw) {
                 TapeEntry &te = tape_.back();
+                te.hw_vcount += static_cast<std::uint32_t>(vert_count);
+                te.hw_icount += static_cast<std::uint32_t>(index_count);
                 if (centroid_weight > 0u && te.hw_draw_index < recording_.size()) {
                     interpolation::DrawSummary &summary = recording_[te.hw_draw_index];
                     summary.world_sum[0] += world_centroid[0];
@@ -744,15 +762,24 @@ public:
                     summary.world_sum[2] += world_centroid[2];
                     summary.world_points += centroid_weight;
                 }
-                const std::uint32_t vbase = te.hw_vcount;
-                tape_hw_.verts.insert(tape_hw_.verts.end(), verts, verts + vert_count);
-                const std::size_t old_isize = tape_hw_.indices.size();
-                tape_hw_.indices.resize(old_isize + index_count);
-                std::uint32_t *dst_i = tape_hw_.indices.data() + old_isize;
-                for (std::size_t k = 0; k < index_count; ++k) dst_i[k] = indices[k] + vbase;
-                te.hw_vcount += static_cast<std::uint32_t>(vert_count);
-                te.hw_icount += static_cast<std::uint32_t>(index_count);
-            } else {
+            }
+        } else {
+            if (interpolate_ && tape_.size() >= 20000) {
+                submit_pending();
+                tape_.clear();
+                tape_hw_.clear();
+                pending_hw_vstart_ = pending_hw_istart_ = pending_hw_ustart_ = 0;
+                touched_.insert(~0u);
+            }
+            const std::uint32_t vfirst = static_cast<std::uint32_t>(arena.verts.size());
+            const std::uint32_t ifirst = static_cast<std::uint32_t>(arena.indices.size());
+            const std::uint32_t ubo_idx = static_cast<std::uint32_t>(arena.ubos.size());
+            arena.verts.insert(arena.verts.end(), verts, verts + vert_count);
+            frame_hw_verts_ += static_cast<std::uint32_t>(vert_count);
+            arena.indices.insert(arena.indices.end(), indices, indices + index_count);
+            arena.ubos.push_back(ubo);
+
+            if (interpolate_) {
                 std::uint32_t draw_idx = 0xFFFFFFFFu;
                 if (!recording_.empty()) {
                     draw_idx = static_cast<std::uint32_t>(recording_.size() - 1u);
@@ -764,51 +791,20 @@ public:
                         summary.world_points += centroid_weight;
                     }
                 }
-                if (tape_.size() >= 20000) {
-                    tape_.clear();
-                    tape_hw_.clear();
-                    touched_.insert(~0u);
-                }
                 TapeEntry te{};
                 te.setup = setup_;
                 te.is_hw = true;
                 te.hw_fast = is_fast_vs;
                 te.hw_draw_index = draw_idx;
                 te.hw_ubo_gen = ubo_gen;
-                te.hw_vfirst = static_cast<std::uint32_t>(tape_hw_.verts.size());
+                te.hw_vfirst = vfirst;
                 te.hw_vcount = static_cast<std::uint32_t>(vert_count);
-                te.hw_ifirst = static_cast<std::uint32_t>(tape_hw_.indices.size());
+                te.hw_ifirst = ifirst;
                 te.hw_icount = static_cast<std::uint32_t>(index_count);
-                te.hw_ubo_idx = static_cast<std::uint32_t>(tape_hw_.ubos.size());
-                tape_hw_.verts.insert(tape_hw_.verts.end(), verts, verts + vert_count);
-                tape_hw_.indices.insert(tape_hw_.indices.end(), indices, indices + index_count);
-                tape_hw_.ubos.push_back(ubo);
+                te.hw_ubo_idx = ubo_idx;
                 tape_.push_back(std::move(te));
             }
-        }
 
-        // Merge consecutive GPU HW T&L strips sharing identical state + UBO into ONE vkCmdDrawIndexed call!
-        const bool merge_pending =
-            !pending_.empty() && pending_.back().is_hw &&
-            (continuation ||
-             (pending_.back().hw_ubo_gen == ubo_gen &&
-              pending_.back().setup.target == setup_.target &&
-              pending_.back().setup.texture_id == setup_.texture_id &&
-              pending_.back().setup.cullable == setup_.cullable &&
-              pending_.back().setup.key == setup_.key));
-        if (merge_pending) {
-            ++frame_hw_merged_;
-            PendingDraw &pd = pending_.back();
-            const std::uint32_t vbase = pd.hw_vcount;
-            pending_hw_verts_.insert(pending_hw_verts_.end(), verts, verts + vert_count);
-            frame_hw_verts_ += static_cast<std::uint32_t>(vert_count);
-            const std::size_t old_isize = pending_hw_indices_.size();
-            pending_hw_indices_.resize(old_isize + index_count);
-            std::uint32_t *dst_i = pending_hw_indices_.data() + old_isize;
-            for (std::size_t k = 0; k < index_count; ++k) dst_i[k] = indices[k] + vbase;
-            pd.hw_vcount += static_cast<std::uint32_t>(vert_count);
-            pd.hw_icount += static_cast<std::uint32_t>(index_count);
-        } else {
             ++frame_hw_draws_;
             if (is_fast_vs) ++frame_hw_fast_;
             PendingDraw pd{};
@@ -816,18 +812,17 @@ public:
             pd.is_hw = true;
             pd.hw_fast = is_fast_vs;
             pd.hw_ubo_gen = ubo_gen;
-            pd.hw_vfirst = static_cast<std::uint32_t>(pending_hw_verts_.size());
+            pd.hw_vfirst = vfirst - static_cast<std::uint32_t>(pending_hw_vstart_);
             pd.hw_vcount = static_cast<std::uint32_t>(vert_count);
-            pd.hw_ifirst = static_cast<std::uint32_t>(pending_hw_indices_.size());
+            pd.hw_ifirst = ifirst - static_cast<std::uint32_t>(pending_hw_istart_);
             pd.hw_icount = static_cast<std::uint32_t>(index_count);
-            pd.hw_ubo_idx = static_cast<std::uint32_t>(pending_hw_ubos_.size());
-            pending_hw_verts_.insert(pending_hw_verts_.end(), verts, verts + vert_count);
-            frame_hw_verts_ += static_cast<std::uint32_t>(vert_count);
-            pending_hw_indices_.insert(pending_hw_indices_.end(), indices, indices + index_count);
-            pending_hw_ubos_.push_back(ubo);
+            pd.hw_ubo_idx = ubo_idx - static_cast<std::uint32_t>(pending_hw_ustart_);
             pending_.push_back(pd);
         }
-        if (pending_hw_verts_.size() >= 65536u || pending_hw_ubos_.size() >= 2048u) submit_pending();
+        if ((arena.verts.size() - pending_hw_vstart_) >= 65536u ||
+            (arena.ubos.size() - pending_hw_ustart_) >= 2048u) {
+            submit_pending();
+        }
     }
 
     void triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override {
@@ -1297,9 +1292,8 @@ private:
     std::vector<Origin> batch_origins_;
     std::vector<PendingDraw> pending_;
     std::vector<GpuVertex> pending_vertices_;
-    std::vector<gpu::HwVertex> pending_hw_verts_;
-    std::vector<std::uint32_t> pending_hw_indices_;
-    std::vector<gpu::HwUniforms> pending_hw_ubos_;
+    HwArena pending_hw_arena_; // used only when !interpolate_
+    std::size_t pending_hw_vstart_{0}, pending_hw_istart_{0}, pending_hw_ustart_{0};
     std::uint32_t frame_hw_draws_{0}, frame_hw_fast_{0}, frame_hw_merged_{0}, frame_hw_verts_{0};
     double last_interp_ms_{0.0};
     std::vector<std::uint32_t> pixels_;
@@ -2981,10 +2975,15 @@ void VkBackend::emit_hw_draw(VkCommandBuffer cmd, const DrawSetup &setup, Render
 
 void VkBackend::submit_pending() {
     if (pending_.empty()) return;
+    HwArena &arena = interpolate_ ? tape_hw_ : pending_hw_arena_;
+    const std::size_t hv_count = arena.verts.size() - pending_hw_vstart_;
+    const std::size_t hi_count = arena.indices.size() - pending_hw_istart_;
+    const std::size_t hu_count = arena.ubos.size() - pending_hw_ustart_;
+
     const VkDeviceSize vbytes = static_cast<VkDeviceSize>(pending_vertices_.size()) * sizeof(GpuVertex);
-    const VkDeviceSize hvbytes = static_cast<VkDeviceSize>(pending_hw_verts_.size()) * sizeof(gpu::HwVertex);
-    const VkDeviceSize hibytes = static_cast<VkDeviceSize>(pending_hw_indices_.size()) * sizeof(std::uint32_t);
-    const VkDeviceSize hubytes = static_cast<VkDeviceSize>(pending_hw_ubos_.size()) * ubo_stride_;
+    const VkDeviceSize hvbytes = static_cast<VkDeviceSize>(hv_count) * sizeof(gpu::HwVertex);
+    const VkDeviceSize hibytes = static_cast<VkDeviceSize>(hi_count) * sizeof(std::uint32_t);
+    const VkDeviceSize hubytes = static_cast<VkDeviceSize>(hu_count) * ubo_stride_;
     const VkDeviceSize total_need = vbytes + hvbytes + hibytes + hubytes + ubo_align_ * 4u;
 
     ensure_recording();
@@ -2994,9 +2993,14 @@ void VkBackend::submit_pending() {
         if (total_need > cur().upload.size) {
             pending_.clear();
             pending_vertices_.clear();
-            pending_hw_verts_.clear();
-            pending_hw_indices_.clear();
-            pending_hw_ubos_.clear();
+            if (interpolate_) {
+                pending_hw_vstart_ = tape_hw_.verts.size();
+                pending_hw_istart_ = tape_hw_.indices.size();
+                pending_hw_ustart_ = tape_hw_.ubos.size();
+            } else {
+                pending_hw_arena_.clear();
+                pending_hw_vstart_ = pending_hw_istart_ = pending_hw_ustart_ = 0;
+            }
             return;
         }
     }
@@ -3008,17 +3012,21 @@ void VkBackend::submit_pending() {
     }
     if (hvbytes > 0) {
         a_hv = alloc_upload(hvbytes, 16);
-        if (a_hv.cpu != nullptr) std::memcpy(a_hv.cpu, pending_hw_verts_.data(), static_cast<std::size_t>(hvbytes));
+        if (a_hv.cpu != nullptr) {
+            std::memcpy(a_hv.cpu, arena.verts.data() + pending_hw_vstart_, static_cast<std::size_t>(hvbytes));
+        }
     }
     if (hibytes > 0) {
         a_hi = alloc_upload(hibytes, 16);
-        if (a_hi.cpu != nullptr) std::memcpy(a_hi.cpu, pending_hw_indices_.data(), static_cast<std::size_t>(hibytes));
+        if (a_hi.cpu != nullptr) {
+            std::memcpy(a_hi.cpu, arena.indices.data() + pending_hw_istart_, static_cast<std::size_t>(hibytes));
+        }
     }
     if (hubytes > 0) {
         a_hu = alloc_upload(hubytes, ubo_align_);
         if (a_hu.cpu != nullptr) {
-            for (std::size_t i = 0; i < pending_hw_ubos_.size(); ++i) {
-                std::memcpy(a_hu.cpu + static_cast<VkDeviceSize>(i) * ubo_stride_, &pending_hw_ubos_[i],
+            for (std::size_t i = 0; i < hu_count; ++i) {
+                std::memcpy(a_hu.cpu + static_cast<VkDeviceSize>(i) * ubo_stride_, &arena.ubos[pending_hw_ustart_ + i],
                             sizeof(gpu::HwUniforms));
             }
         }
@@ -3054,9 +3062,14 @@ void VkBackend::submit_pending() {
     }
     pending_.clear();
     pending_vertices_.clear();
-    pending_hw_verts_.clear();
-    pending_hw_indices_.clear();
-    pending_hw_ubos_.clear();
+    if (interpolate_) {
+        pending_hw_vstart_ = tape_hw_.verts.size();
+        pending_hw_istart_ = tape_hw_.indices.size();
+        pending_hw_ustart_ = tape_hw_.ubos.size();
+    } else {
+        pending_hw_arena_.clear();
+        pending_hw_vstart_ = pending_hw_istart_ = pending_hw_ustart_ = 0;
+    }
 }
 
 // ---------------------------------------------------------------- transfers & readback
@@ -3556,6 +3569,7 @@ void VkBackend::finish_flip() {
     update_stretch();
     tape_.clear();
     tape_hw_.clear();
+    pending_hw_vstart_ = pending_hw_istart_ = pending_hw_ustart_ = 0;
     touched_.clear();
     cameras_.clear();
     camera_ = kNoCamera;
@@ -4326,6 +4340,7 @@ bool VkBackend::present_interpolated(RenderTarget &shown, const float uv_max[2])
     previous_ = std::move(mine);
     std::swap(prev_tape_hw_, tape_hw_);
     tape_hw_.clear();
+    pending_hw_vstart_ = pending_hw_istart_ = pending_hw_ustart_ = 0;
     if (done) flip_.now = &previous_;
     previous_cameras_ = cameras_;
     previous_valid_ = !copied && !self_sampled && !previous_.empty();

@@ -200,24 +200,6 @@ inline float load_f32_raw(const std::uint8_t *p) noexcept {
     return v;
 }
 
-inline std::uint64_t fast_hash64(const std::uint8_t *p, std::size_t n, std::uint64_t seed = 0x9E3779B97F4A7C15ull) noexcept {
-    std::uint64_t h = seed ^ (static_cast<std::uint64_t>(n) * 0xBF58476D1CE4E5B9ull);
-    std::size_t i = 0;
-    for (; i + 8u <= n; i += 8u) {
-        std::uint64_t w;
-        std::memcpy(&w, p + i, 8u);
-        h = (h ^ w) * 0x94D049BB133111EBull;
-        h ^= h >> 31u;
-    }
-    if (i < n) {
-        std::uint64_t tail = 0;
-        std::memcpy(&tail, p + i, n - i);
-        h = (h ^ tail) * 0x94D049BB133111EBull;
-        h ^= h >> 31u;
-    }
-    return h;
-}
-
 bool compare(std::uint32_t func, int value, int ref) {
     switch (func & 7u) {
     case 0: return false;
@@ -952,63 +934,9 @@ void Ge::draw_primitive(std::uint32_t data) {
             }
         };
 
-        // carmenPSP Static Decoded Mesh Cache (ala PC Engine Static VBO):
-        // 85-95% of PSP 3D map/character vertex buffers are static in guest RAM across frames.
-        // Direct-mapped 8192-slot O(1) cache skips vertex decoding, format conversion, and strip indexing!
-        static const bool mesh_cache_enabled = [] {
-            const char *e = std::getenv("CARMEN_MESH_CACHE");
-            return e == nullptr || e[0] != '0';
-        }();
-        if (mesh_cache_enabled && mesh_cache_.empty()) mesh_cache_.resize(kMeshCacheSlots);
-
-        const std::uint32_t idx_bytes = (index_format == 0u) ? 0u : (index_format == 1u ? 1u : (index_format == 2u ? 2u : 4u));
-        const std::uint8_t *vbase_direct = (index_format == 0u) ? host(vaddr, count * vsize) : nullptr;
-        const std::uint8_t *ibase_direct = (index_format != 0u) ? host(iaddr, count * idx_bytes) : nullptr;
-
-        DecodedMeshEntry *cache_slot = nullptr;
-        std::uint64_t data_hash = 0;
-        bool cache_eligible = false;
-        if (mesh_cache_enabled && count <= 4096u) {
-            if (index_format == 0u && vbase_direct != nullptr) {
-                data_hash = fast_hash64(vbase_direct, static_cast<std::size_t>(count) * vsize);
-                cache_eligible = true;
-            } else if (index_format != 0u && ibase_direct != nullptr) {
-                data_hash = fast_hash64(ibase_direct, static_cast<std::size_t>(count) * idx_bytes);
-                cache_eligible = true;
-            }
-        }
-        if (cache_eligible) {
-            const std::size_t slot_idx =
-                ((vaddr >> 4u) ^ (iaddr * 0x9E3779B1u) ^ (count * 0x85EBCA77u) ^ (vt * 0xC2B2AE3Du) ^
-                 static_cast<std::uint32_t>(type)) &
-                (kMeshCacheSlots - 1u);
-            cache_slot = &mesh_cache_[slot_idx];
-            if (index_format == 0u && cache_slot->vaddr == vaddr && cache_slot->iaddr == 0u &&
-                cache_slot->vt == vt && cache_slot->count == count && cache_slot->type == type &&
-                cache_slot->data_hash == data_hash && !cache_slot->verts.empty()) {
-                regs_[kVaddr] = vaddr + count * vsize;
-                float wsum[3] = {0.0f, 0.0f, 0.0f};
-                std::uint32_t samples = 0u;
-                if (!hw_continuation) {
-                    samples = cache_slot->sample_count;
-                    for (std::uint32_t s = 0; s < samples; ++s) {
-                        float wp[3];
-                        mul43(world_, cache_slot->local_samples[s], wp);
-                        wsum[0] += wp[0]; wsum[1] += wp[1]; wsum[2] += wp[2];
-                    }
-                }
-                backend_->draw_hw(*this, cached_hw_ubo_, ubo_key, hw_continuation, cache_slot->verts.data(),
-                                  cache_slot->verts.size(), cache_slot->indices.data(), cache_slot->indices.size(),
-                                  wsum, samples);
-                last_hw_raster_gen_ = raster_state_gen_;
-                last_hw_layer_ = layer_;
-                return;
-            }
-        }
-
         std::size_t draw_vcount = 0;
         if (index_format == 0u) {
-            const std::uint8_t *vbase = vbase_direct;
+            const std::uint8_t *vbase = host(vaddr, count * vsize);
             hw_verts_.resize(count);
             for (unsigned i = 0; i < count; ++i) {
                 const std::uint8_t *rv = (vbase != nullptr) ? (vbase + i * vsize) : host(vaddr + i * vsize, vsize);
@@ -1019,7 +947,8 @@ void Ge::draw_primitive(std::uint32_t data) {
             draw_vcount = hw_verts_.size();
             regs_[kVaddr] = vaddr + count * vsize;
         } else {
-            const std::uint8_t *ibase = ibase_direct;
+            const std::uint32_t idx_bytes = index_format == 1u ? 1u : (index_format == 2u ? 2u : 4u);
+            const std::uint8_t *ibase = host(iaddr, count * idx_bytes);
             hw_raw_idx_.resize(count);
             std::uint32_t min_idx = 0xFFFFFFFFu, max_idx = 0u;
             for (unsigned i = 0; i < count; ++i) {
@@ -1040,32 +969,6 @@ void Ge::draw_primitive(std::uint32_t data) {
             const std::uint32_t span = (max_idx >= min_idx) ? (max_idx - min_idx + 1u) : 0u;
             if (span > 0u && span <= 4096u && span <= count * 2u) {
                 const std::uint8_t *vbase = host(vaddr + min_idx * vsize, span * vsize);
-                if (cache_slot != nullptr && vbase != nullptr) {
-                    data_hash = fast_hash64(vbase, static_cast<std::size_t>(span) * vsize, data_hash);
-                    if (cache_slot->vaddr == vaddr && cache_slot->iaddr == iaddr && cache_slot->vt == vt &&
-                        cache_slot->count == count && cache_slot->type == type &&
-                        cache_slot->data_hash == data_hash && !cache_slot->verts.empty()) {
-                        regs_[kIaddr] = iaddr + count * idx_bytes;
-                        float wsum[3] = {0.0f, 0.0f, 0.0f};
-                        std::uint32_t samples = 0u;
-                        if (!hw_continuation) {
-                            samples = cache_slot->sample_count;
-                            for (std::uint32_t s = 0; s < samples; ++s) {
-                                float wp[3];
-                                mul43(world_, cache_slot->local_samples[s], wp);
-                                wsum[0] += wp[0]; wsum[1] += wp[1]; wsum[2] += wp[2];
-                            }
-                        }
-                        backend_->draw_hw(*this, cached_hw_ubo_, ubo_key, hw_continuation, cache_slot->verts.data(),
-                                          cache_slot->verts.size(), cache_slot->indices.data(),
-                                          cache_slot->indices.size(), wsum, samples);
-                        last_hw_raster_gen_ = raster_state_gen_;
-                        last_hw_layer_ = layer_;
-                        return;
-                    }
-                } else {
-                    cache_slot = nullptr;
-                }
                 hw_verts_.resize(span);
                 for (std::uint32_t k = 0; k < span; ++k) {
                     const std::uint8_t *rv = (vbase != nullptr) ? (vbase + k * vsize) : host(vaddr + (min_idx + k) * vsize, vsize);
@@ -1073,7 +976,6 @@ void Ge::draw_primitive(std::uint32_t data) {
                 }
                 emit_tri_indices([&](unsigned i) { return hw_raw_idx_[i] - min_idx; });
             } else {
-                cache_slot = nullptr;
                 hw_verts_.resize(count);
                 for (unsigned i = 0; i < count; ++i) {
                     decode_hw(host(vaddr + hw_raw_idx_[i] * vsize, vsize), hw_verts_[i]);
@@ -1085,36 +987,13 @@ void Ge::draw_primitive(std::uint32_t data) {
         }
 
         if (draw_vcount > 0u && !hw_indices_.empty()) {
-            const std::uint32_t samples = static_cast<std::uint32_t>(std::min<std::size_t>(4u, draw_vcount));
-            if (cache_slot != nullptr) {
-                const std::size_t old_bytes =
-                    cache_slot->verts.size() * sizeof(HwVertex) + cache_slot->indices.size() * sizeof(std::uint32_t);
-                const std::size_t new_bytes =
-                    draw_vcount * sizeof(HwVertex) + hw_indices_.size() * sizeof(std::uint32_t);
-                if (mesh_cache_bytes_ - old_bytes + new_bytes <= (24u << 20)) {
-                    mesh_cache_bytes_ = mesh_cache_bytes_ - old_bytes + new_bytes;
-                    cache_slot->vaddr = vaddr;
-                    cache_slot->iaddr = (index_format != 0u) ? iaddr : 0u;
-                    cache_slot->vt = vt;
-                    cache_slot->count = count;
-                    cache_slot->type = static_cast<std::uint8_t>(type);
-                    cache_slot->data_hash = data_hash;
-                    cache_slot->verts.assign(hw_verts_.begin(), hw_verts_.begin() + static_cast<std::ptrdiff_t>(draw_vcount));
-                    cache_slot->indices = hw_indices_;
-                    cache_slot->sample_count = samples;
-                    for (std::uint32_t s = 0; s < samples; ++s) {
-                        const std::size_t idx = (samples > 1u) ? (s * (draw_vcount - 1u)) / (samples - 1u) : 0u;
-                        std::memcpy(cache_slot->local_samples[s], hw_verts_[idx].pos, 12);
-                    }
-                }
-            }
             // Fast 4-sample world-space centroid for 60 FPS frame matching (skipped on merged continuations).
             float wsum[3] = {0.0f, 0.0f, 0.0f};
             std::uint32_t out_samples = 0u;
             if (!hw_continuation) {
-                out_samples = samples;
-                for (std::uint32_t s = 0; s < samples; ++s) {
-                    const std::size_t idx = (samples > 1u) ? (s * (draw_vcount - 1u)) / (samples - 1u) : 0u;
+                out_samples = static_cast<std::uint32_t>(std::min<std::size_t>(4u, draw_vcount));
+                for (std::uint32_t s = 0; s < out_samples; ++s) {
+                    const std::size_t idx = (out_samples > 1u) ? (s * (draw_vcount - 1u)) / (out_samples - 1u) : 0u;
                     float wp[3];
                     mul43(world_, hw_verts_[idx].pos, wp);
                     wsum[0] += wp[0]; wsum[1] += wp[1]; wsum[2] += wp[2];
