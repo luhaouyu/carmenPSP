@@ -1275,7 +1275,7 @@ L_08B35944:
           ctx.vfpu[psprecomp::AllegrexContext::vfpu_vector_lane_index(0u, 4u, vfpu_i)] = std::bit_cast<float>(static_cast<std::uint32_t>(vfpu_d[vfpu_i]));
       }
       ctx.eat_vfpu_prefixes(); }
-    abi::unsupported(rt, 0x08B35950u, 0xD03C8080u, "vfpu4 not lowered yet"); return;
+    ctx.execute_vfpu_vi2x(0u, 0u, 4u, 0u);
     ctx.set_gpr(6, ctx.vfpu_scalar_bits(0u));
     mem.aot_store32(ctx.gpr[16] + static_cast<std::uint32_t>(0), ctx.gpr[6]);
     ctx.set_gpr(16, ctx.gpr[16] + ctx.gpr[17]);
@@ -2638,7 +2638,7 @@ L_08B3640C:
       ctx.read_vfpu_vector_with_source_prefix(vfpu_t, 0u, 3u, 1u);
       for (std::uint32_t i = 0; i < 3u; ++i) vfpu_d[i] = vfpu_s[i] + vfpu_t[i];
       ctx.write_vfpu_vector_with_destination_prefix(vfpu_d, 0u, 3u); }
-    abi::unsupported(rt, 0x08B3644Cu, 0xD0238004u, "vfpu4 not lowered yet"); return;
+    ctx.execute_vfpu_vrnd(4u, 0u, 3u, 3u);
     { float vfpu_s[4]{}, vfpu_t[4]{}, vfpu_d[4]{};
       ctx.read_vfpu_vector_with_source_prefix(vfpu_s, 4u, 1u, 0u);
       ctx.read_vfpu_vector_with_source_prefix(vfpu_t, 67u, 1u, 1u);
@@ -68179,8 +68179,8 @@ L_08B580AC:
       }
       const float vfpu_value[1]{std::bit_cast<float>(vfpu_bits)};
       ctx.write_vfpu_vector_with_destination_prefix(vfpu_value, 65u, 1u); }
-    abi::unsupported(rt, 0x08B58100u, 0xD0428080u, "vfpu4 not lowered yet"); return;
-    abi::unsupported(rt, 0x08B58104u, 0xD0420181u, "vfpu4 not lowered yet"); return;
+    ctx.execute_vfpu_vbfy(0u, 0u, 4u, false);
+    ctx.execute_vfpu_vbfy(1u, 1u, 2u, false);
     { float vfpu_s[4]{}, vfpu_d[4]{};
       ctx.read_vfpu_vector_with_source_prefix(vfpu_s, 32u, 1u, 0u);
       for (std::uint32_t i = 0; i < 1u; ++i) vfpu_d[i] = 1.0f / vfpu_s[i];
@@ -73473,7 +73473,7 @@ L_08B59E14:
           ctx.vfpu[psprecomp::AllegrexContext::vfpu_vector_lane_index(0u, 4u, vfpu_i)] = std::bit_cast<float>(static_cast<std::uint32_t>(vfpu_d[vfpu_i]));
       }
       ctx.eat_vfpu_prefixes(); }
-    abi::unsupported(rt, 0x08B59E28u, 0xD03C8080u, "vfpu4 not lowered yet"); return;
+    ctx.execute_vfpu_vi2x(0u, 0u, 4u, 0u);
     ctx.set_gpr(2, ctx.vfpu_scalar_bits(0u));
     // nop
     return;

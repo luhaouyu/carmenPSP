@@ -267,6 +267,10 @@ bool interpret_vfpu(Context &ctx, psprecomp::GuestMemory &mem, const psprecomp::
     }
     if (op == 0x34u && ((w >> 21u) & 31u) == 1u) {
         const std::uint32_t operation = (w >> 16u) & 31u;
+        if (operation <= 3u) {
+            ctx.execute_vfpu_vrnd(vd, vs, n, operation);
+            return true;
+        }
         if (operation >= 28u && operation <= 31u) {
             ctx.execute_vfpu_vi2x(vd, vs, n, operation - 28u);
             return true;

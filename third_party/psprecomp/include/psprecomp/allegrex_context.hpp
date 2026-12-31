@@ -800,6 +800,34 @@ struct alignas(16) AllegrexContext {
         write_vfpu_vector_with_destination_prefix(out, destination_scalar_register, 1u);
     }
 
+    void execute_vfpu_vrnd(std::uint32_t destination_register, std::uint32_t source_register,
+                           std::uint32_t length, std::uint32_t operation) noexcept {
+        if (operation == 0u) { // vrnds.s
+            const std::uint32_t seed = vfpu_scalar_bits(source_register);
+            vfpu_ctrl[8] = seed != 0u ? seed : 0x3F800001u;
+            eat_vfpu_prefixes();
+            return;
+        }
+        if (length == 0u || length > 4u) return;
+        std::uint32_t state = vfpu_ctrl[8];
+        if (state == 0u) state = 0x3F800001u;
+        float out[4]{};
+        for (std::uint32_t i = 0u; i < length; ++i) {
+            state ^= state << 13u;
+            state ^= state >> 17u;
+            state ^= state << 5u;
+            if (operation == 1u) { // vrndi
+                out[i] = std::bit_cast<float>(state);
+            } else if (operation == 2u) { // vrndf1: [1.0, 2.0)
+                out[i] = std::bit_cast<float>(0x3F800000u | (state & 0x007FFFFFu));
+            } else { // vrndf2: [2.0, 4.0)
+                out[i] = std::bit_cast<float>(0x40000000u | (state & 0x007FFFFFu));
+            }
+        }
+        vfpu_ctrl[8] = state;
+        write_vfpu_vector_with_destination_prefix(out, destination_register, length);
+    }
+
     template <std::uint32_t DestinationScalarRegister, std::uint32_t SourceRegister,
               std::uint32_t TargetRegister, std::uint32_t Length>
     PSPRECOMP_CONTEXT_FORCEINLINE void execute_vfpu_vdot_ct() noexcept {

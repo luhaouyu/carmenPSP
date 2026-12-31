@@ -94,13 +94,70 @@ std::string emit_extension(const psprecomp::DecodedInstruction &d, std::uint32_t
             << "u, \"break (guest trap)\"); return;\n";
         return out.str();
     }
-    // VFPU4 group 2: vsocp (operation 5) and vsgn (operation 10).
+    // VFPU1: vcrs (sub 5) and vdet (sub 6).
+    if ((d.word >> 26u) == 0x19u) {
+        const std::uint32_t sub = (d.word >> 23u) & 7u;
+        const std::uint32_t size_code = ((d.word >> 7u) & 1u) | (((d.word >> 15u) & 1u) << 1u);
+        const std::uint32_t length = size_code + 1u;
+        const std::uint32_t destination = d.word & 0x7Fu;
+        const std::uint32_t source = (d.word >> 8u) & 0x7Fu;
+        const std::uint32_t target = (d.word >> 16u) & 0x7Fu;
+        if (sub == 5u) {
+            out << "    ctx.execute_vfpu_vcrs(" << destination << "u, " << source << "u, " << target << "u, "
+                << length << "u);\n";
+            return out.str();
+        }
+        if (sub == 6u) {
+            out << "    ctx.execute_vfpu_vdet(" << destination << "u, " << source << "u, " << target << "u, "
+                << length << "u);\n";
+            return out.str();
+        }
+    }
+    // VFPU4 group 1: vrnds/vrndi/vrndf1/vrndf2 (ops 0..3) and vi2uc/vi2c/vi2us/vi2s (ops 28..31).
+    if ((d.word >> 26u) == 0x34u && ((d.word >> 21u) & 31u) == 1u) {
+        const std::uint32_t operation = (d.word >> 16u) & 31u;
+        const std::uint32_t size_code = ((d.word >> 7u) & 1u) | (((d.word >> 15u) & 1u) << 1u);
+        const std::uint32_t length = size_code + 1u;
+        const std::uint32_t destination = d.word & 0x7Fu;
+        const std::uint32_t source = (d.word >> 8u) & 0x7Fu;
+        if (operation <= 3u) {
+            out << "    ctx.execute_vfpu_vrnd(" << destination << "u, " << source << "u, " << length << "u, "
+                << operation << "u);\n";
+            return out.str();
+        }
+        if (operation >= 28u && operation <= 31u) {
+            out << "    ctx.execute_vfpu_vi2x(" << destination << "u, " << source << "u, " << length << "u, "
+                << (operation - 28u) << "u);\n";
+            return out.str();
+        }
+    }
+    // VFPU4 group 2: vsrt1..4 (ops 0,1,8,9), vbfy1/2 (ops 2,3), vsocp (op 5), vsgn (op 10), vt4444/5551/5650 (25..27).
     if ((d.word >> 26u) == 0x34u && ((d.word >> 21u) & 31u) == 2u) {
         const std::uint32_t operation = (d.word >> 16u) & 31u;
         const std::uint32_t size_code = ((d.word >> 7u) & 1u) | (((d.word >> 15u) & 1u) << 1u);
         const std::uint32_t length = size_code + 1u;
         const std::uint32_t destination = d.word & 0x7Fu;
         const std::uint32_t source = (d.word >> 8u) & 0x7Fu;
+        if (operation == 0u || operation == 1u) {
+            out << "    ctx.execute_vfpu_vsrt(" << destination << "u, " << source << "u, " << length << "u, "
+                << operation << "u);\n";
+            return out.str();
+        }
+        if (operation == 2u || operation == 3u) {
+            out << "    ctx.execute_vfpu_vbfy(" << destination << "u, " << source << "u, " << length << "u, "
+                << (operation == 3u ? "true" : "false") << ");\n";
+            return out.str();
+        }
+        if (operation == 8u || operation == 9u) {
+            out << "    ctx.execute_vfpu_vsrt(" << destination << "u, " << source << "u, " << length << "u, "
+                << (operation - 6u) << "u);\n";
+            return out.str();
+        }
+        if (operation >= 25u && operation <= 27u) {
+            out << "    ctx.execute_vfpu_color_conv(" << destination << "u, " << source << "u, " << length << "u, "
+                << (operation - 24u) << "u);\n";
+            return out.str();
+        }
         if (operation == 10u) {
             out << "    { float vfpu_s[4]{}, vfpu_d[4]{};\n"
                 << "      ctx.read_vfpu_vector_with_source_prefix(vfpu_s, " << source << "u, " << length << "u, 0u);\n"
