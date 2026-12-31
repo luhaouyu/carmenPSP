@@ -217,6 +217,10 @@ private:
     std::vector<HwVertex> hw_verts_;
     std::vector<std::uint32_t> hw_indices_;
     std::vector<std::uint32_t> hw_raw_idx_;
+    HwUniforms cached_hw_ubo_{};
+    std::uint64_t tl_state_gen_{1};
+    std::uint64_t cached_hw_ubo_gen_{0};
+    std::uint32_t cached_hw_ubo_vt_{0};
     bool bbox_visible_{true};
     Stats stats_;
 };

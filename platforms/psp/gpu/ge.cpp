@@ -321,26 +321,35 @@ void Ge::execute(std::uint32_t word, std::uint32_t) {
     case kBezier: case kSpline: draw_bezier_or_spline(cmd, data); return;
     case kBoundingBox: test_bounding_box(data & 0xFFFFu); return;
     case kWorldMatrixNumber: world_i_ = data & 15u; return;
-    case kWorldMatrixData: if (world_i_ < 12) world_.m[world_i_++] = float24(data); return;
+    case kWorldMatrixData: if (world_i_ < 12) world_.m[world_i_++] = float24(data); ++tl_state_gen_; return;
     case kViewMatrixNumber: view_i_ = data & 15u; return;
-    case kViewMatrixData: if (view_i_ < 12) view_.m[view_i_++] = float24(data); ++camera_generation_; return;
+    case kViewMatrixData: if (view_i_ < 12) view_.m[view_i_++] = float24(data); ++camera_generation_; ++tl_state_gen_; return;
     case kProjMatrixNumber: proj_i_ = data & 15u; return;
-    case kProjMatrixData: if (proj_i_ < 16) proj_.m[proj_i_++] = float24(data); ++camera_generation_; return;
+    case kProjMatrixData: if (proj_i_ < 16) proj_.m[proj_i_++] = float24(data); ++camera_generation_; ++tl_state_gen_; return;
     case kTgenMatrixNumber: texgen_i_ = data & 15u; return;
-    case kTgenMatrixData: if (texgen_i_ < 12) texgen_.m[texgen_i_++] = float24(data); return;
+    case kTgenMatrixData: if (texgen_i_ < 12) texgen_.m[texgen_i_++] = float24(data); ++tl_state_gen_; return;
     case kBoneMatrixNumber: bone_i_ = data & 0x7Fu; return;
     case kBoneMatrixData:
         if (bone_i_ < 96) {
             bones_[bone_i_ / 12].m[bone_i_ % 12] = float24(data);
             ++bone_i_;
         }
+        ++tl_state_gen_;
         return;
     case kLoadClut: load_clut(data); return;
     case kTransferStart: block_transfer(data); return;
     default:
         if (cmd >= kMorphWeight0 && cmd < kMorphWeight0 + 8) morph_[cmd - kMorphWeight0] = float24(data);
         if ((cmd >= kViewportXScale && cmd <= kViewportZCenter) || cmd == kOffsetX || cmd == kOffsetY) ++camera_generation_;
-        regs_[cmd] = data;
+        if (regs_[cmd] != data) {
+            regs_[cmd] = data;
+            if ((cmd >= kLightingEnable && cmd <= kFogEnable) ||
+                (cmd >= kViewportXScale && cmd <= kOffsetY) ||
+                (cmd >= kReverseNormal && cmd <= 0x9Au) ||
+                cmd == kTexMapMode || cmd == kFog1 || cmd == kFog2) {
+                ++tl_state_gen_;
+            }
+        }
         return;
     }
 }
@@ -706,7 +715,6 @@ void Ge::draw_primitive(std::uint32_t data) {
     // Timing the drawing commands costs a clock read each; only when the interpolation log is on.
     static const bool timed = std::getenv("MHF_INTERP_LOG") != nullptr;
     const auto t_start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (!through && (regs_[kLightingEnable] & 1u) != 0) prepare_lighting(); // once per draw (see LightSetup)
     const Layout layout = layout_for(vt);
     const unsigned tc_fmt = vt & 3u, color_fmt = (vt >> 2u) & 7u, normal_fmt = (vt >> 5u) & 3u, pos_fmt = (vt >> 7u) & 3u;
     const unsigned weight_fmt = (vt >> 9u) & 3u, weight_count = ((vt >> 14u) & 7u) + 1u;
@@ -717,21 +725,6 @@ void Ge::draw_primitive(std::uint32_t data) {
     const std::uint32_t tex_map = regs_[kTexMapMode] & 3u;
     const std::uint32_t tex_src = (regs_[kTexMapMode] >> 8u) & 3u;
     const bool need_normal = lighting || (tex_map == 1u && tex_src >= 2u);
-    const float tex_su = float24(regs_[kTexScaleU]), tex_sv = float24(regs_[kTexScaleV]);
-    const float tex_ou = float24(regs_[kTexOffsetU]), tex_ov = float24(regs_[kTexOffsetV]);
-    const float fog1 = fog_enable ? float24(regs_[kFog1]) : 0.0f;
-    const float fog2 = fog_enable ? float24(regs_[kFog2]) : 0.0f;
-    float mat_col[4];
-    unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), mat_col);
-    Matrix44 vp{};
-    if (!through) mul44_m43(proj_, view_, vp);
-
-    const float vp_sx = float24(regs_[kViewportXScale]), vp_sy = float24(regs_[kViewportYScale]), vp_sz = float24(regs_[kViewportZScale]);
-    const float vp_cx = float24(regs_[kViewportXCenter]), vp_cy = float24(regs_[kViewportYCenter]), vp_cz = float24(regs_[kViewportZCenter]);
-    const float off_x = static_cast<float>(regs_[kOffsetX] & 0xFFFFu) / 16.0f;
-    const float off_y = static_cast<float>(regs_[kOffsetY] & 0xFFFFu) / 16.0f;
-    const float vp_cx_off = vp_cx - off_x;
-    const float vp_cy_off = vp_cy - off_y;
 
     // carmenPSP Full GPU Hardware T&L fast path: offloads 8-bone skinning, World/View/Proj transform,
     // PSP 4-light Phong/Blinn-Phong lighting, TexGen, fog, and hardware clipping to Vulkan draw_hw.vert.
@@ -739,77 +732,99 @@ void Ge::draw_primitive(std::uint32_t data) {
     const bool flat_shade = (regs_[kShadeMode] & 1u) == 0;
     if (backend_ != nullptr && backend_->supports_hw_tl() && !through && !clear_mode && !flat_shade && morphs == 1u &&
         tex_map != 2u && count >= 3u && (type == 3u || type == 4u || type == 5u)) {
-        constexpr float kInv255 = 1.0f / 255.0f;
-        HwUniforms ubo{};
-        auto pack_mat43 = [](const Matrix43 &m, float out[16]) {
-            out[0] = m.m[0];  out[1] = m.m[1];  out[2] = m.m[2];   out[3] = 0.0f;
-            out[4] = m.m[3];  out[5] = m.m[4];  out[6] = m.m[5];   out[7] = 0.0f;
-            out[8] = m.m[6];  out[9] = m.m[7];  out[10] = m.m[8];  out[11] = 0.0f;
-            out[12] = m.m[9]; out[13] = m.m[10]; out[14] = m.m[11]; out[15] = 1.0f;
-        };
-        pack_mat43(world_, ubo.world);
-        std::memcpy(ubo.clip_from_world, vp.m.data(), 64);
-        if (tex_map == 1u) pack_mat43(texgen_, ubo.texgen);
-
         const unsigned active_bones = (weight_fmt != 0u) ? std::min(weight_count, 8u) : 0u;
-        for (unsigned b = 0; b < active_bones; ++b) {
-            const Matrix43 &bm = bones_[b];
-            float *dst = ubo.bones + b * 12u;
-            dst[0] = bm.m[0]; dst[1] = bm.m[3]; dst[2] = bm.m[6]; dst[3] = bm.m[9];
-            dst[4] = bm.m[1]; dst[5] = bm.m[4]; dst[6] = bm.m[7]; dst[7] = bm.m[10];
-            dst[8] = bm.m[2]; dst[9] = bm.m[5]; dst[10] = bm.m[8]; dst[11] = bm.m[11];
-        }
-        ubo.view_z_row[0] = view_.m[2]; ubo.view_z_row[1] = view_.m[5];
-        ubo.view_z_row[2] = view_.m[8]; ubo.view_z_row[3] = view_.m[11];
-        ubo.vp_scale_off[0] = vp_sx; ubo.vp_scale_off[1] = vp_sy;
-        ubo.vp_scale_off[2] = vp_cx_off; ubo.vp_scale_off[3] = vp_cy_off;
-        ubo.vp_z_fog[0] = vp_sz; ubo.vp_z_fog[1] = vp_cz;
-        ubo.vp_z_fog[2] = fog1; ubo.vp_z_fog[3] = fog2;
-        ubo.tex_xform[0] = tex_su; ubo.tex_xform[1] = tex_sv;
-        ubo.tex_xform[2] = tex_ou; ubo.tex_xform[3] = tex_ov;
-        for (int i = 0; i < 4; ++i) ubo.mat_ambient[i] = mat_col[i] * kInv255;
+        // Dirty-tracked UBO cache: consecutive strips sharing transforms/bones/lights skip prepare_lighting(),
+        // mul44_m43(), and 1.1 KB UBO packing, and merge into ONE vkCmdDrawIndexed call in VkBackend!
+        if (cached_hw_ubo_gen_ != tl_state_gen_ || cached_hw_ubo_vt_ != vt) {
+            constexpr float kInv255 = 1.0f / 255.0f;
+            if (lighting) prepare_lighting();
+            Matrix44 vp{};
+            mul44_m43(proj_, view_, vp);
+            float mat_col[4];
+            unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), mat_col);
+            const float vp_sx = float24(regs_[kViewportXScale]), vp_sy = float24(regs_[kViewportYScale]), vp_sz = float24(regs_[kViewportZScale]);
+            const float vp_cx = float24(regs_[kViewportXCenter]), vp_cy = float24(regs_[kViewportYCenter]), vp_cz = float24(regs_[kViewportZCenter]);
+            const float off_x = static_cast<float>(regs_[kOffsetX] & 0xFFFFu) / 16.0f;
+            const float off_y = static_cast<float>(regs_[kOffsetY] & 0xFFFFu) / 16.0f;
+            const float tex_su = float24(regs_[kTexScaleU]), tex_sv = float24(regs_[kTexScaleV]);
+            const float tex_ou = float24(regs_[kTexOffsetU]), tex_ov = float24(regs_[kTexOffsetV]);
+            const float fog1 = fog_enable ? float24(regs_[kFog1]) : 0.0f;
+            const float fog2 = fog_enable ? float24(regs_[kFog2]) : 0.0f;
 
-        if (lighting) {
-            const LightSetup &s = light_setup_;
-            for (int i = 0; i < 4; ++i) {
-                ubo.mat_ambient[i] = s.ambient[i] * kInv255;
-                ubo.global_ambient[i] = s.global[i] * kInv255;
+            HwUniforms &ubo = cached_hw_ubo_;
+            ubo = HwUniforms{};
+            auto pack_mat43 = [](const Matrix43 &m, float out[16]) {
+                out[0] = m.m[0];  out[1] = m.m[1];  out[2] = m.m[2];   out[3] = 0.0f;
+                out[4] = m.m[3];  out[5] = m.m[4];  out[6] = m.m[5];   out[7] = 0.0f;
+                out[8] = m.m[6];  out[9] = m.m[7];  out[10] = m.m[8];  out[11] = 0.0f;
+                out[12] = m.m[9]; out[13] = m.m[10]; out[14] = m.m[11]; out[15] = 1.0f;
+            };
+            pack_mat43(world_, ubo.world);
+            std::memcpy(ubo.clip_from_world, vp.m.data(), 64);
+            if (tex_map == 1u) pack_mat43(texgen_, ubo.texgen);
+
+            for (unsigned b = 0; b < active_bones; ++b) {
+                const Matrix43 &bm = bones_[b];
+                float *dst = ubo.bones + b * 12u;
+                dst[0] = bm.m[0]; dst[1] = bm.m[3]; dst[2] = bm.m[6]; dst[3] = bm.m[9];
+                dst[4] = bm.m[1]; dst[5] = bm.m[4]; dst[6] = bm.m[7]; dst[7] = bm.m[10];
+                dst[8] = bm.m[2]; dst[9] = bm.m[5]; dst[10] = bm.m[8]; dst[11] = bm.m[11];
             }
-            for (int i = 0; i < 3; ++i) {
-                ubo.mat_diffuse[i] = s.diffuse[i] * kInv255;
-                ubo.mat_specular[i] = s.specular[i] * kInv255;
-                ubo.mat_emissive[i] = s.emissive[i] * kInv255;
-            }
-            ubo.mat_diffuse[3] = s.shininess;
-            for (unsigned i = 0; i < 4; ++i) {
-                const LightSetup::Light &l = s.lights[i];
-                if (!l.on) continue;
-                const float *p = (l.kind == 0u) ? l.direction : l.lp;
-                ubo.light_pos[i][0] = p[0]; ubo.light_pos[i][1] = p[1]; ubo.light_pos[i][2] = p[2];
-                ubo.light_pos[i][3] = static_cast<float>(l.kind);
-                ubo.light_dir[i][0] = l.ld_norm[0]; ubo.light_dir[i][1] = l.ld_norm[1]; ubo.light_dir[i][2] = l.ld_norm[2];
-                ubo.light_dir[i][3] = static_cast<float>(l.comp);
-                ubo.light_att[i][0] = l.att[0]; ubo.light_att[i][1] = l.att[1]; ubo.light_att[i][2] = l.att[2];
-                ubo.light_att[i][3] = l.cutoff;
-                for (int c = 0; c < 3; ++c) {
-                    ubo.light_amb[i][c] = l.lac[c] * kInv255;
-                    ubo.light_dif[i][c] = l.ldc[c] * kInv255;
-                    ubo.light_spc[i][c] = l.lsc[c] * kInv255;
+            ubo.view_z_row[0] = view_.m[2]; ubo.view_z_row[1] = view_.m[5];
+            ubo.view_z_row[2] = view_.m[8]; ubo.view_z_row[3] = view_.m[11];
+            ubo.vp_scale_off[0] = vp_sx; ubo.vp_scale_off[1] = vp_sy;
+            ubo.vp_scale_off[2] = vp_cx - off_x; ubo.vp_scale_off[3] = vp_cy - off_y;
+            ubo.vp_z_fog[0] = vp_sz; ubo.vp_z_fog[1] = vp_cz;
+            ubo.vp_z_fog[2] = fog1; ubo.vp_z_fog[3] = fog2;
+            ubo.tex_xform[0] = tex_su; ubo.tex_xform[1] = tex_sv;
+            ubo.tex_xform[2] = tex_ou; ubo.tex_xform[3] = tex_ov;
+            for (int i = 0; i < 4; ++i) ubo.mat_ambient[i] = mat_col[i] * kInv255;
+
+            if (lighting) {
+                const LightSetup &s = light_setup_;
+                for (int i = 0; i < 4; ++i) {
+                    ubo.mat_ambient[i] = s.ambient[i] * kInv255;
+                    ubo.global_ambient[i] = s.global[i] * kInv255;
                 }
-                ubo.light_amb[i][3] = l.spot_exp;
-                ubo.light_dif[i][3] = 1.0f;
+                for (int i = 0; i < 3; ++i) {
+                    ubo.mat_diffuse[i] = s.diffuse[i] * kInv255;
+                    ubo.mat_specular[i] = s.specular[i] * kInv255;
+                    ubo.mat_emissive[i] = s.emissive[i] * kInv255;
+                }
+                ubo.mat_diffuse[3] = s.shininess;
+                for (unsigned i = 0; i < 4; ++i) {
+                    const LightSetup::Light &l = s.lights[i];
+                    if (!l.on) continue;
+                    const float *p = (l.kind == 0u) ? l.direction : l.lp;
+                    ubo.light_pos[i][0] = p[0]; ubo.light_pos[i][1] = p[1]; ubo.light_pos[i][2] = p[2];
+                    ubo.light_pos[i][3] = static_cast<float>(l.kind);
+                    ubo.light_dir[i][0] = l.ld_norm[0]; ubo.light_dir[i][1] = l.ld_norm[1]; ubo.light_dir[i][2] = l.ld_norm[2];
+                    ubo.light_dir[i][3] = static_cast<float>(l.comp);
+                    ubo.light_att[i][0] = l.att[0]; ubo.light_att[i][1] = l.att[1]; ubo.light_att[i][2] = l.att[2];
+                    ubo.light_att[i][3] = l.cutoff;
+                    for (int c = 0; c < 3; ++c) {
+                        ubo.light_amb[i][c] = l.lac[c] * kInv255;
+                        ubo.light_dif[i][c] = l.ldc[c] * kInv255;
+                        ubo.light_spc[i][c] = l.lsc[c] * kInv255;
+                    }
+                    ubo.light_amb[i][3] = l.spot_exp;
+                    ubo.light_dif[i][3] = 1.0f;
+                }
             }
+            ubo.hw_flags[0] = active_bones;
+            ubo.hw_flags[1] = (lighting ? 1u : 0u) |
+                              (color_fmt != 0u ? 2u : 0u) |
+                              ((lighting && light_setup_.reverse_normal) ? 4u : 0u) |
+                              ((lighting && light_setup_.separate) ? 8u : 0u) |
+                              (fog_enable ? 16u : 0u) |
+                              ((lighting ? (light_setup_.update & 7u) : 0u) << 5u) |
+                              ((tex_map & 3u) << 8u) |
+                              ((tex_src & 3u) << 10u) |
+                              ((lighting && light_setup_.any_light_on) ? 4096u : 0u);
+            cached_hw_ubo_gen_ = tl_state_gen_;
+            cached_hw_ubo_vt_ = vt;
         }
-        ubo.hw_flags[0] = active_bones;
-        ubo.hw_flags[1] = (lighting ? 1u : 0u) |
-                          (color_fmt != 0u ? 2u : 0u) |
-                          ((lighting && light_setup_.reverse_normal) ? 4u : 0u) |
-                          ((lighting && light_setup_.separate) ? 8u : 0u) |
-                          (fog_enable ? 16u : 0u) |
-                          ((lighting ? (light_setup_.update & 7u) : 0u) << 5u) |
-                          ((tex_map & 3u) << 8u) |
-                          ((tex_src & 3u) << 10u) |
-                          ((lighting && light_setup_.any_light_on) ? 4096u : 0u);
+        const std::uint64_t ubo_key = (cached_hw_ubo_gen_ << 24u) ^ static_cast<std::uint64_t>(vt);
 
         auto decode_hw = [&](const std::uint8_t *raw_v, HwVertex &hv) {
             if (raw_v == nullptr) {
@@ -912,13 +927,9 @@ void Ge::draw_primitive(std::uint32_t data) {
                 const std::uint8_t *rv = (vbase != nullptr) ? (vbase + i * vsize) : host(vaddr + i * vsize, vsize);
                 decode_hw(rv, hw_verts_[i]);
             }
-            if (type == 3u) {
-                hw_indices_.clear();
-                draw_vcount = (count / 3u) * 3u;
-            } else {
-                emit_tri_indices([](unsigned i) { return i; });
-                draw_vcount = hw_verts_.size();
-            }
+            // Always emit indices so consecutive LIST/STRIP/FAN draws sharing state+UBO merge into ONE draw call!
+            emit_tri_indices([](unsigned i) { return i; });
+            draw_vcount = hw_verts_.size();
             regs_[kVaddr] = vaddr + count * vsize;
         } else {
             const std::uint32_t idx_bytes = index_format == 1u ? 1u : (index_format == 2u ? 2u : 4u);
@@ -960,8 +971,7 @@ void Ge::draw_primitive(std::uint32_t data) {
             regs_[kIaddr] = iaddr + count * idx_bytes;
         }
 
-        const bool is_indexed = (index_format != 0u) || (type != 3u);
-        if (draw_vcount > 0u && (!is_indexed || !hw_indices_.empty())) {
+        if (draw_vcount > 0u && !hw_indices_.empty()) {
             // Fast 4-sample world-space centroid for 60 FPS frame matching (negligible CPU cost).
             float wsum[3] = {0.0f, 0.0f, 0.0f};
             const std::uint32_t samples = static_cast<std::uint32_t>(std::min<std::size_t>(4u, draw_vcount));
@@ -971,12 +981,28 @@ void Ge::draw_primitive(std::uint32_t data) {
                 mul43(world_, hw_verts_[idx].pos, wp);
                 wsum[0] += wp[0]; wsum[1] += wp[1]; wsum[2] += wp[2];
             }
-            backend_->draw_hw(*this, ubo, hw_verts_.data(), draw_vcount,
-                              hw_indices_.empty() ? nullptr : hw_indices_.data(), hw_indices_.size(),
-                              wsum, samples);
+            backend_->draw_hw(*this, cached_hw_ubo_, ubo_key, hw_verts_.data(), draw_vcount,
+                              hw_indices_.data(), hw_indices_.size(), wsum, samples);
         }
         return;
     }
+
+    if (lighting) prepare_lighting(); // once per draw (see LightSetup)
+    const float tex_su = float24(regs_[kTexScaleU]), tex_sv = float24(regs_[kTexScaleV]);
+    const float tex_ou = float24(regs_[kTexOffsetU]), tex_ov = float24(regs_[kTexOffsetV]);
+    const float fog1 = fog_enable ? float24(regs_[kFog1]) : 0.0f;
+    const float fog2 = fog_enable ? float24(regs_[kFog2]) : 0.0f;
+    float mat_col[4];
+    unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), mat_col);
+    Matrix44 vp{};
+    if (!through) mul44_m43(proj_, view_, vp);
+
+    const float vp_sx = float24(regs_[kViewportXScale]), vp_sy = float24(regs_[kViewportYScale]), vp_sz = float24(regs_[kViewportZScale]);
+    const float vp_cx = float24(regs_[kViewportXCenter]), vp_cy = float24(regs_[kViewportYCenter]), vp_cz = float24(regs_[kViewportZCenter]);
+    const float off_x = static_cast<float>(regs_[kOffsetX] & 0xFFFFu) / 16.0f;
+    const float off_y = static_cast<float>(regs_[kOffsetY] & 0xFFFFu) / 16.0f;
+    const float vp_cx_off = vp_cx - off_x;
+    const float vp_cy_off = vp_cy - off_y;
 
     auto decode_and_transform = [&](std::uint32_t addr, const std::uint8_t *raw_v) -> Vertex {
         DecodedVertex in{};

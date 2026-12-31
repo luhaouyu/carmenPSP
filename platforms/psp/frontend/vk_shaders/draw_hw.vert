@@ -71,21 +71,29 @@ void main() {
         vec4 p4 = vec4(a_pos, 1.0);
         vec3 sp = vec3(0.0);
         vec3 sn = vec3(0.0);
-        float w[8];
-        w[0] = a_weights0.x; w[1] = a_weights0.y; w[2] = a_weights0.z; w[3] = a_weights0.w;
-        w[4] = a_weights1.x; w[5] = a_weights1.y; w[6] = a_weights1.z; w[7] = a_weights1.w;
-        for (uint b = 0u; b < bone_count; ++b) {
-            float wb = w[b];
-            if (wb == 0.0) continue;
-            uint base = b * 3u;
-            vec4 r0 = hw.u_bones[base + 0u];
-            vec4 r1 = hw.u_bones[base + 1u];
-            vec4 r2 = hw.u_bones[base + 2u];
-            sp += vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4)) * wb;
-            if (need_normal) {
-                sn += vec3(dot(r0.xyz, a_normal), dot(r1.xyz, a_normal), dot(r2.xyz, a_normal)) * wb;
+        // Unrolled bone weights (avoids local float[8] array spills on Mali Valhall / Adreno).
+        #define APPLY_BONE(IDX, W)                                                               \
+            if ((IDX) < bone_count && (W) != 0.0) {                                              \
+                uint base = (IDX) * 3u;                                                          \
+                vec4 r0 = hw.u_bones[base + 0u];                                                 \
+                vec4 r1 = hw.u_bones[base + 1u];                                                 \
+                vec4 r2 = hw.u_bones[base + 2u];                                                 \
+                sp += vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4)) * (W);                         \
+                if (need_normal) {                                                               \
+                    sn += vec3(dot(r0.xyz, a_normal), dot(r1.xyz, a_normal), dot(r2.xyz, a_normal)) * (W); \
+                }                                                                                \
             }
+        APPLY_BONE(0u, a_weights0.x)
+        APPLY_BONE(1u, a_weights0.y)
+        APPLY_BONE(2u, a_weights0.z)
+        APPLY_BONE(3u, a_weights0.w)
+        if (bone_count > 4u) {
+            APPLY_BONE(4u, a_weights1.x)
+            APPLY_BONE(5u, a_weights1.y)
+            APPLY_BONE(6u, a_weights1.z)
+            APPLY_BONE(7u, a_weights1.w)
         }
+        #undef APPLY_BONE
         model_pos = sp;
         if (need_normal) model_norm = sn;
     }

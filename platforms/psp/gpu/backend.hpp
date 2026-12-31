@@ -90,10 +90,10 @@ public:
     // direct TRIANGLE_LIST draws), uniform transform/skinning/lighting block, and a world-space centroid sample for
     // 60 FPS frame matching.
     [[nodiscard]] virtual bool supports_hw_tl() const noexcept { return false; }
-    virtual void draw_hw(const Ge &ge, const HwUniforms &ubo, const HwVertex *verts, std::size_t vert_count,
-                         const std::uint32_t *indices, std::size_t index_count, const float world_centroid[3],
-                         std::uint32_t centroid_weight) {
-        (void)ge; (void)ubo; (void)verts; (void)vert_count; (void)indices; (void)index_count;
+    virtual void draw_hw(const Ge &ge, const HwUniforms &ubo, std::uint64_t ubo_gen, const HwVertex *verts,
+                         std::size_t vert_count, const std::uint32_t *indices, std::size_t index_count,
+                         const float world_centroid[3], std::uint32_t centroid_weight) {
+        (void)ge; (void)ubo; (void)ubo_gen; (void)verts; (void)vert_count; (void)indices; (void)index_count;
         (void)world_centroid; (void)centroid_weight;
     }
     // Axis-aligned rectangle between two corners; color, depth and fog come from `b`.
