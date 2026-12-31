@@ -48,7 +48,17 @@ struct OpenFile {
     std::uint64_t image_offset{};
     std::uint64_t image_size{};
     std::uint64_t position{};
+    int async_cb{-1};
+    std::uint32_t async_cb_arg{};
 };
+
+void notify_io_async(Runtime &rt, OpenFile &f) {
+    if (f.async_cb <= 0) return;
+    auto &cbs = rt.kernel().callbacks;
+    if (auto it = cbs.find(f.async_cb); it != cbs.end()) {
+        rt.kernel().notify_callback(it->second, f.async_cb_arg);
+    }
+}
 
 struct OpenDir {
     std::vector<fs::directory_entry> entries;
@@ -364,7 +374,9 @@ void IoCloseAsync(Runtime &rt, Context &ctx) {
     f->async_result = 0;
     f->async_pending = true;
     f->psp_path = "\x01close";
+    notify_io_async(rt, *f);
     ret(ctx, 0);
+    rt.kernel().preempt_if_needed();
 }
 
 void IoRead(Runtime &rt, Context &ctx) {
@@ -379,7 +391,9 @@ void IoReadAsync(Runtime &rt, Context &ctx) {
     }
     f->async_result = do_read(rt, sarg(ctx, 0), arg(ctx, 1), arg(ctx, 2));
     f->async_pending = true;
+    notify_io_async(rt, *f);
     ret(ctx, 0);
+    rt.kernel().preempt_if_needed();
 }
 
 void IoWrite(Runtime &rt, Context &ctx) {
@@ -394,7 +408,9 @@ void IoWriteAsync(Runtime &rt, Context &ctx) {
     }
     f->async_result = do_write(rt, sarg(ctx, 0), arg(ctx, 1), arg(ctx, 2));
     f->async_pending = true;
+    notify_io_async(rt, *f);
     ret(ctx, 0);
+    rt.kernel().preempt_if_needed();
 }
 
 // 64-bit offsets arrive in an aligned register pair: (a2, a3), whence in t0.
@@ -412,7 +428,9 @@ void IoLseekAsync(Runtime &rt, Context &ctx) {
     const std::int64_t offset = static_cast<std::int64_t>(arg(ctx, 2) | (static_cast<std::uint64_t>(arg(ctx, 3)) << 32u));
     f->async_result = do_seek(rt, sarg(ctx, 0), offset, sarg(ctx, 4));
     f->async_pending = true;
+    notify_io_async(rt, *f);
     ret(ctx, 0);
+    rt.kernel().preempt_if_needed();
 }
 
 void IoLseek32(Runtime &rt, Context &ctx) {
@@ -427,7 +445,9 @@ void IoLseek32Async(Runtime &rt, Context &ctx) {
     }
     f->async_result = do_seek(rt, sarg(ctx, 0), sarg(ctx, 1), sarg(ctx, 2));
     f->async_pending = true;
+    notify_io_async(rt, *f);
     ret(ctx, 0);
+    rt.kernel().preempt_if_needed();
 }
 
 void finish_async(Runtime &rt, Context &ctx, bool poll) {
@@ -665,9 +685,86 @@ void IoDevctl(Runtime &rt, Context &ctx) {
     ret(ctx, 0);
 }
 
-void IoIoctl(Runtime &, Context &ctx) { ret(ctx, 0); }
+std::int64_t do_ioctl(Runtime &rt, OpenFile &f, std::uint32_t cmd, std::uint32_t outdata, std::uint32_t outlen) {
+    std::uint64_t file_size = f.image_size;
+    if (f.file != nullptr) {
+        const long cur = std::ftell(f.file);
+        if (std::fseek(f.file, 0, SEEK_END) == 0) {
+            const long end = std::ftell(f.file);
+            if (end >= 0) file_size = static_cast<std::uint64_t>(end);
+        }
+        if (cur >= 0) std::fseek(f.file, cur, SEEK_SET);
+    }
+    const std::uint32_t lba = static_cast<std::uint32_t>(f.image_offset / IsoImage::kSectorSize);
+    if (cmd == 0x01020007u) {
+        // UMD file size in bytes (u64).
+        if (outdata != 0 && outlen >= 8u && rt.memory().contains(outdata, 8u)) {
+            rt.memory().store32(outdata, static_cast<std::uint32_t>(file_size));
+            rt.memory().store32(outdata + 4u, static_cast<std::uint32_t>(file_size >> 32u));
+        }
+        return 0;
+    }
+    if (cmd == 0x01020001u || cmd == 0x01020006u) {
+        // UMD file start LBA (u32).
+        if (outdata != 0 && outlen >= 4u && rt.memory().contains(outdata, 4u)) {
+            rt.memory().store32(outdata, lba);
+        }
+        return 0;
+    }
+    if (cmd == 0x01020002u || cmd == 0x01020003u) {
+        if (outdata != 0 && outlen >= 4u && rt.memory().contains(outdata, 4u)) {
+            rt.memory().store32(outdata, static_cast<std::uint32_t>(file_size));
+            if (outlen >= 8u && rt.memory().contains(outdata, 8u)) {
+                rt.memory().store32(outdata + 4u, static_cast<std::uint32_t>(file_size >> 32u));
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+void IoIoctl(Runtime &rt, Context &ctx) {
+    OpenFile *f = file(rt, sarg(ctx, 0));
+    if (f == nullptr) {
+        ret(ctx, error::kIoBadFile);
+        return;
+    }
+    ret(ctx, static_cast<std::uint32_t>(do_ioctl(rt, *f, arg(ctx, 1), arg(ctx, 4), arg(ctx, 5))));
+}
+
+void IoIoctlAsync(Runtime &rt, Context &ctx) {
+    OpenFile *f = file(rt, sarg(ctx, 0));
+    if (f == nullptr) {
+        ret(ctx, error::kIoBadFile);
+        return;
+    }
+    f->async_result = do_ioctl(rt, *f, arg(ctx, 1), arg(ctx, 4), arg(ctx, 5));
+    f->async_pending = true;
+    notify_io_async(rt, *f);
+    ret(ctx, 0);
+    rt.kernel().preempt_if_needed();
+}
+
 void IoChangeAsyncPriority(Runtime &, Context &ctx) { ret(ctx, 0); }
-void IoSetAsyncCallback(Runtime &, Context &ctx) { ret(ctx, 0); }
+
+void IoSetAsyncCallback(Runtime &rt, Context &ctx) {
+    OpenFile *f = file(rt, sarg(ctx, 0));
+    if (f == nullptr) {
+        ret(ctx, error::kIoBadFile);
+        return;
+    }
+    const int cbid = sarg(ctx, 1);
+    f->async_cb = cbid > 0 ? cbid : -1;
+    f->async_cb_arg = arg(ctx, 2);
+    const bool already_pending = f->async_pending && f->async_cb > 0;
+    if (already_pending) {
+        notify_io_async(rt, *f);
+    }
+    ret(ctx, 0);
+    if (already_pending) {
+        rt.kernel().preempt_if_needed();
+    }
+}
 void IoAssign(Runtime &, Context &ctx) { ret(ctx, 0); }
 void IoGetDevType(Runtime &, Context &ctx) { ret(ctx, 0x20u); } // block device
 
@@ -703,6 +800,7 @@ const HleFunction kFunctions[] = {
     {"IoFileMgrForUser", 0x779103A0u, "sceIoRename", &IoRename},
     {"IoFileMgrForUser", 0x54F5FB11u, "sceIoDevctl", &IoDevctl},
     {"IoFileMgrForUser", 0x63632449u, "sceIoIoctl", &IoIoctl},
+    {"IoFileMgrForUser", 0xE95A012Bu, "sceIoIoctlAsync", &IoIoctlAsync},
     {"IoFileMgrForUser", 0xB293727Fu, "sceIoChangeAsyncPriority", &IoChangeAsyncPriority},
     {"IoFileMgrForUser", 0xA12A0514u, "sceIoSetAsyncCallback", &IoSetAsyncCallback},
     {"IoFileMgrForUser", 0xB2A628C1u, "sceIoAssign", &IoAssign},

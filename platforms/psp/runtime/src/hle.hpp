@@ -109,6 +109,9 @@ void profiler_register_thread(const char *name);
 void ge_shutdown(Runtime &rt);
 void ge_present(Runtime &rt, std::uint32_t address, std::uint32_t stride, std::uint32_t format);
 
+// Runs the current thread's notified callbacks (hle_thread.cpp). Returns how many ran.
+int run_callbacks(Runtime &rt, Context &ctx);
+
 // Registration of each module group (called from Runtime's constructor).
 std::span<const HleFunction> thread_functions();   // ThreadManForUser, Kernel_Library
 std::span<const HleFunction> sysmem_functions();   // SysMemUserForUser

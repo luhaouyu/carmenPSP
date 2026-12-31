@@ -795,7 +795,7 @@ void NotifyCallback(Runtime &rt, Context &ctx) {
 }
 
 // Runs the current thread's notified callbacks on its own stack, preserving its registers. Returns how many ran.
-int run_callbacks(Runtime &rt, Context &ctx) {
+int run_callbacks_impl(Runtime &rt, Context &ctx) {
     auto *t = k(rt).current();
     if (t == nullptr) return 0;
     int ran = 0;
@@ -827,14 +827,14 @@ int run_callbacks(Runtime &rt, Context &ctx) {
     return ran;
 }
 
-void CheckCallback(Runtime &rt, Context &ctx) { ret(ctx, run_callbacks(rt, ctx) > 0 ? 1u : 0u); }
+void CheckCallback(Runtime &rt, Context &ctx) { ret(ctx, run_callbacks_impl(rt, ctx) > 0 ? 1u : 0u); }
 
 // The *CB form of a wait: runs notified callbacks before waiting and whenever a notification interrupts the wait.
 template <void (*Wait)(Runtime &, Context &)>
 void with_callbacks(Runtime &rt, Context &ctx) {
     auto *t = k(rt).current();
     for (;;) {
-        run_callbacks(rt, ctx);
+        run_callbacks_impl(rt, ctx);
         t->callback_wait = true;
         Wait(rt, ctx);
         t->callback_wait = false;
@@ -921,6 +921,8 @@ const HleFunction kFunctions[] = {
 };
 
 } // namespace
+
+int run_callbacks(Runtime &rt, Context &ctx) { return run_callbacks_impl(rt, ctx); }
 
 std::span<const HleFunction> thread_functions() { return kFunctions; }
 

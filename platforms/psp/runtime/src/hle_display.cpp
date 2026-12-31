@@ -121,6 +121,20 @@ void DisplayWaitVblankStart(Runtime &rt, Context &ctx) {
     ret(ctx, 0);
 }
 
+void DisplayWaitVblankStartCB(Runtime &rt, Context &ctx) {
+    auto *t = rt.kernel().current();
+    for (;;) {
+        run_callbacks(rt, ctx);
+        if (t != nullptr) t->callback_wait = true;
+        const std::uint32_t r = rt.kernel().wait(Kernel::WaitType::Vblank, 0, next_vblank(rt));
+        if (t != nullptr) t->callback_wait = false;
+        if (r != Kernel::kCallbackInterrupt) {
+            ret(ctx, 0);
+            return;
+        }
+    }
+}
+
 void DisplayGetVcount(Runtime &rt, Context &ctx) { ret(ctx, static_cast<std::uint32_t>(vcount(rt))); }
 
 void DisplayIsVblank(Runtime &rt, Context &ctx) {
@@ -233,9 +247,9 @@ const HleFunction kFunctions[] = {
     {"sceDisplay", 0x289D82FEu, "sceDisplaySetFrameBuf", &DisplaySetFrameBuf},
     {"sceDisplay", 0xEEDA2E54u, "sceDisplayGetFrameBuf", &DisplayGetFrameBuf},
     {"sceDisplay", 0x984C27E7u, "sceDisplayWaitVblankStart", &DisplayWaitVblankStart},
-    {"sceDisplay", 0x46F186C3u, "sceDisplayWaitVblankStartCB", &DisplayWaitVblankStart},
+    {"sceDisplay", 0x46F186C3u, "sceDisplayWaitVblankStartCB", &DisplayWaitVblankStartCB},
     {"sceDisplay", 0x36CDFADEu, "sceDisplayWaitVblank", &DisplayWaitVblankStart},
-    {"sceDisplay", 0x8EB9EC49u, "sceDisplayWaitVblankCB", &DisplayWaitVblankStart},
+    {"sceDisplay", 0x8EB9EC49u, "sceDisplayWaitVblankCB", &DisplayWaitVblankStartCB},
     {"sceDisplay", 0x9C6EAAD7u, "sceDisplayGetVcount", &DisplayGetVcount},
     {"sceDisplay", 0x4D4E10ECu, "sceDisplayIsVblank", &DisplayIsVblank},
     {"sceDisplay", 0x773DD3A3u, "sceDisplayGetCurrentHcount", &DisplayGetCurrentHcount},

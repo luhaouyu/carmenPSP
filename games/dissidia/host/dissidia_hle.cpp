@@ -65,15 +65,7 @@ void AtracGetInternalErrorInfo(Runtime &rt, Context &ctx) {
     ret(ctx, 0);
 }
 
-// ------------------------------------------------------------------ IoFileMgrForUser / ThreadManForUser
-
-void IoIoctlAsync(Runtime &rt, Context &ctx) {
-    if (const auto *fn = rt.find_hle("IoFileMgrForUser", 0x63632449u)) {
-        fn->handler(rt, ctx);
-        return;
-    }
-    ret(ctx, 0);
-}
+// ------------------------------------------------------------------ ThreadManForUser
 
 void KernelCancelSema(Runtime &rt, Context &ctx) {
     const std::uint32_t out_waiters = arg(ctx, 2);
@@ -182,6 +174,17 @@ void NetAdhocctlGetPeerInfo(Runtime &, Context &ctx) {
 
 void NetAdhocMatchingCreate(Runtime &, Context &ctx) { ret(ctx, 1u); }
 
+template <std::uint32_t Nid>
+void SupPreAccStub(Runtime &, Context &ctx) {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        std::fprintf(stderr, "[dissidia/hle] scesupPreAcc_%08X(a0=0x%08X a1=0x%08X) -> 0\n",
+                     Nid, arg(ctx, 0), arg(ctx, 1));
+    }
+    ret(ctx, 0);
+}
+
 // ------------------------------------------------------------------ Table
 
 const HleFunction kExtraFunctions[] = {
@@ -204,8 +207,7 @@ const HleFunction kExtraFunctions[] = {
     {"sceAtrac3plus", 0x7DB31251u, "sceAtracAddStreamData", &RetZero},
     {"sceAtrac3plus", 0xE88F759Bu, "sceAtracGetInternalErrorInfo", &AtracGetInternalErrorInfo},
 
-    // IoFileMgrForUser
-    {"IoFileMgrForUser", 0xE95A012Bu, "sceIoIoctlAsync", &IoIoctlAsync},
+    // IoFileMgrForUser (sceIoIoctlAsync is now natively implemented in hle_io.cpp)
     {"IoFileMgrForUser", 0xB8A740F4u, "sceIoChstat", &RetZero},
 
     // ThreadManForUser
@@ -238,14 +240,14 @@ const HleFunction kExtraFunctions[] = {
     {"sceNetAdhocMatching", 0xF16EAF4Fu, "sceNetAdhocMatchingDelete", &RetZero},
 
     // scesupPreAcc (Square Enix UMD Pre-Access / Data Install cache helper — clean no-op stubs)
-    {"scesupPreAcc", 0x110E318Bu, "scesupPreAcc_110E318B", &RetZero},
-    {"scesupPreAcc", 0x13AE25B3u, "scesupPreAcc_13AE25B3", &RetZero},
-    {"scesupPreAcc", 0x28C5F696u, "scesupPreAcc_28C5F696", &RetZero},
-    {"scesupPreAcc", 0x2EC3F4D9u, "scesupPreAcc_2EC3F4D9", &RetZero},
-    {"scesupPreAcc", 0x348BA3E2u, "scesupPreAcc_348BA3E2", &RetZero},
-    {"scesupPreAcc", 0x86DEBD66u, "scesupPreAcc_86DEBD66", &RetZero},
-    {"scesupPreAcc", 0xA0EAF444u, "scesupPreAcc_A0EAF444", &RetZero},
-    {"scesupPreAcc", 0xB03FF882u, "scesupPreAcc_B03FF882", &RetZero},
+    {"scesupPreAcc", 0x110E318Bu, "scesupPreAcc_110E318B", &SupPreAccStub<0x110E318Bu>},
+    {"scesupPreAcc", 0x13AE25B3u, "scesupPreAcc_13AE25B3", &SupPreAccStub<0x13AE25B3u>},
+    {"scesupPreAcc", 0x28C5F696u, "scesupPreAcc_28C5F696", &SupPreAccStub<0x28C5F696u>},
+    {"scesupPreAcc", 0x2EC3F4D9u, "scesupPreAcc_2EC3F4D9", &SupPreAccStub<0x2EC3F4D9u>},
+    {"scesupPreAcc", 0x348BA3E2u, "scesupPreAcc_348BA3E2", &SupPreAccStub<0x348BA3E2u>},
+    {"scesupPreAcc", 0x86DEBD66u, "scesupPreAcc_86DEBD66", &SupPreAccStub<0x86DEBD66u>},
+    {"scesupPreAcc", 0xA0EAF444u, "scesupPreAcc_A0EAF444", &SupPreAccStub<0xA0EAF444u>},
+    {"scesupPreAcc", 0xB03FF882u, "scesupPreAcc_B03FF882", &SupPreAccStub<0xB03FF882u>},
 };
 
 } // namespace
