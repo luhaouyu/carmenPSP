@@ -147,6 +147,7 @@ public:
     // The hook of a call patch at `pc` in the program that holds it (the executable, or the overlay loaded there), when
     // one is registered: for the interpreter, which runs it before the instruction as recompiled code does.
     [[nodiscard]] HookFunction call_patch_hook(std::uint32_t pc) const;
+    [[nodiscard]] bool has_call_patches() const noexcept { return any_call_patches_; }
     // Instruction patches (region map [patches]): generated code reads the switch the first time it runs the
     // instruction, so the game program turns patches on before the game starts.
     void enable_patch(std::string name);
