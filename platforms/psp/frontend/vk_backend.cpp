@@ -667,6 +667,11 @@ public:
           pipeline_cache_path_(std::move(pipeline_cache_path)),
           mid_list_most_(factor_) {
         if (live == nullptr) own_live_.texture_filter = texture_filter;
+        batch_.reserve(1024);
+        pending_vertices_.reserve(4096);
+        pending_hw_arena_.verts.reserve(8192);
+        pending_hw_arena_.indices.reserve(16384);
+        pending_hw_arena_.ubos.reserve(64);
     }
 
     ~VkBackend() override { shutdown(); }
@@ -708,6 +713,10 @@ public:
 
     [[nodiscard]] bool supports_hw_tl() const noexcept override {
         return hw_tl_enabled_ && draw_hw_vs_ != VK_NULL_HANDLE;
+    }
+
+    [[nodiscard]] float perspective_scale_x(std::uint32_t target) const noexcept override {
+        return (shown_target(target) && frame_stretch_ > 1.0f) ? (1.0f / frame_stretch_) : 1.0f;
     }
 
     void draw_hw(const gpu::Ge &ge, const gpu::HwUniforms &ubo, std::uint64_t ubo_gen, bool continuation,
@@ -1288,6 +1297,12 @@ private:
     std::unordered_map<std::uint64_t, CachedTexture> textures_;
     std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> palettes_;
     std::uint64_t texture_budget_bytes_{0};
+    std::uint64_t last_tex_vram_bytes_{0};
+    std::uint32_t report_tex_evictions_{0};
+    std::chrono::steady_clock::time_point report_start_{};
+    std::uint64_t report_presented_{0};
+    std::uint32_t report_stalls_{0};
+    std::chrono::steady_clock::time_point last_stall_log_{};
     RenderTarget *current_{nullptr};
     std::array<std::uint32_t, 4> shown_targets_{~0u, ~0u, ~0u, ~0u};
     std::size_t shown_next_{0};
@@ -2551,15 +2566,21 @@ void VkBackend::keep_palette(std::uint64_t texture, std::uint64_t key) {
 }
 
 void VkBackend::enforce_texture_budget() {
-    if (texture_budget_bytes_ == 0 || textures_.empty()) return;
+    if (texture_budget_bytes_ == 0 || textures_.empty()) {
+        last_tex_vram_bytes_ = 0;
+        return;
+    }
     std::uint64_t total = 0;
+    for (const auto &[key, t] : textures_) {
+        total += t.bytes;
+    }
+    last_tex_vram_bytes_ = total;
+    if (total <= texture_budget_bytes_) return; // zero-alloc fast path!
     std::vector<std::uint64_t> candidates;
     candidates.reserve(textures_.size());
     for (const auto &[key, t] : textures_) {
-        total += t.bytes;
         if (t.img.image != VK_NULL_HANDLE && t.last_use + 2 < frame_) candidates.push_back(key);
     }
-    if (total <= texture_budget_bytes_) return;
     std::sort(candidates.begin(), candidates.end(),
               [&](std::uint64_t a, std::uint64_t b) { return textures_.at(a).last_use < textures_.at(b).last_use; });
     const std::uint64_t reduce = std::min(total - texture_budget_bytes_, texture_budget_bytes_ / 8);
@@ -2572,7 +2593,9 @@ void VkBackend::enforce_texture_budget() {
         submit_pending();
         retire_image(it->second.img);
         textures_.erase(it);
+        ++report_tex_evictions_;
     }
+    last_tex_vram_bytes_ = total;
 }
 
 std::uint64_t VkBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
@@ -3455,6 +3478,18 @@ void VkBackend::show_image(VkImg *img, float uv_max_x, float uv_max_y, bool inte
                 live_->presented_ms.store(static_cast<float>(smoothed_present_ms_), std::memory_order_relaxed);
                 // Report actual frame pacing work duration to Android ADPF once per real presented frame.
                 host::perf_frame(dt_ns);
+                if (dt_ms >= 55.0) {
+                    ++report_stalls_;
+                    if (last_stall_log_ == std::chrono::steady_clock::time_point{} ||
+                        std::chrono::duration<double>(swap_end - last_stall_log_).count() >= 2.0) {
+                        last_stall_log_ = swap_end;
+                        std::fprintf(stderr,
+                                     "[carmenPSP/stall] dt=%.1fms frame=%llu tex=%zu vram=%.1fMB temp=%dC\n",
+                                     dt_ms, static_cast<unsigned long long>(frame_), textures_.size(),
+                                     static_cast<double>(last_tex_vram_bytes_) / (1024.0 * 1024.0),
+                                     host::thermal_temp_c());
+                    }
+                }
             }
         }
         last_presented_ = swap_end;
@@ -3589,11 +3624,29 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
 }
 
 void VkBackend::finish_flip() {
+    if (report_start_ == std::chrono::steady_clock::time_point{}) {
+        report_start_ = std::chrono::steady_clock::now();
+        report_presented_ = live_->presented_frames.load(std::memory_order_relaxed);
+    }
     if (frame_ > 0 && frame_ % 180 == 0) {
+        const auto now = std::chrono::steady_clock::now();
+        const double seconds = std::max(0.001, std::chrono::duration<double>(now - report_start_).count());
+        const auto presented = live_->presented_frames.load(std::memory_order_relaxed);
+        const double out_fps = static_cast<double>(presented - report_presented_) / seconds;
         std::fprintf(stderr,
-                     "[carmenPSP/perf] frame %llu: hw_draws=%u (fast=%u, merged=%u), hw_verts=%u, rec=%zu, interp=%.2fms, factor=%d\n",
-                     static_cast<unsigned long long>(frame_), frame_hw_draws_, frame_hw_fast_, frame_hw_merged_,
-                     frame_hw_verts_, summaries_before_.size(), last_interp_ms_, factor_);
+                     "[carmenPSP/perf] f=%llu out=%.1ffps(%.1fms) D=%u(fast=%u,mrg=%u) V=%u "
+                     "TC=%zu EV=%u VRAM=%.1fMB ST=%u THM=%dC(%d%%) asp=%.3f sw=%ux%u fac=%d\n",
+                     static_cast<unsigned long long>(frame_), out_fps, smoothed_present_ms_,
+                     frame_hw_draws_, frame_hw_fast_, frame_hw_merged_, frame_hw_verts_,
+                     textures_.size(), report_tex_evictions_,
+                     static_cast<double>(last_tex_vram_bytes_) / (1024.0 * 1024.0),
+                     report_stalls_, host::thermal_temp_c(),
+                     static_cast<int>(std::lround(host::thermal_headroom() * 100.0f)),
+                     picture_aspect_, c_.swapchain_extent.width, c_.swapchain_extent.height, factor_);
+        report_start_ = now;
+        report_presented_ = presented;
+        report_tex_evictions_ = 0;
+        report_stalls_ = 0;
     }
     frame_hw_draws_ = frame_hw_fast_ = frame_hw_merged_ = frame_hw_verts_ = 0;
     ++frame_;

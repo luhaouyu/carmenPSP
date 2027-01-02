@@ -103,6 +103,7 @@ public:
 private:
     ListResult run_commands(std::uint32_t pc, std::uint32_t stall, const ListEvent &on_event);
     void execute(std::uint32_t word, std::uint32_t pc);
+    void update_projection();
     void draw_primitive(std::uint32_t data);
     void draw_bezier_or_spline(std::uint32_t cmd, std::uint32_t data);
     void test_bounding_box(std::uint32_t count);
@@ -203,7 +204,9 @@ private:
     std::array<std::uint32_t, 256> regs_{};
     Matrix43 world_, view_, texgen_;
     std::array<Matrix43, 8> bones_{};
-    Matrix44 proj_;
+    Matrix44 guest_proj_, proj_;
+    float projection_scale_x_{1.0f};
+    bool projection_dirty_{};
     unsigned world_i_{}, view_i_{}, proj_i_{}, texgen_i_{}, bone_i_{};
     std::array<float, 8> morph_{1, 0, 0, 0, 0, 0, 0, 0};
     std::uint32_t base_{}, offset_{};

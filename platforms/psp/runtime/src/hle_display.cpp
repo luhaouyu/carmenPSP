@@ -102,6 +102,26 @@ void DisplaySetFrameBuf(Runtime &rt, Context &ctx) {
         rt.memory().contains(0x08A6B418u, 4u)) {
         rt.memory().store32(0x08A6B418u, 0u);
     }
+    // carmenPSP True Native 60 FPS patch for Dissidia: Final Fantasy (ULUS10437):
+    // The frame timer object pointer lives at 0x08B96D10 (initialized in f_08909648 with interval=2 for 30 FPS).
+    // Setting timer+16 = 1 unlocks true native 60 Hz rendering; f_08909770 automatically computes real elapsed
+    // delta-time at timer+24 (elapsed_vblanks * 1/60s), keeping battle/menu speed 100% accurate with factor=1.
+    if (rt.options().native_60fps && rt.options().adhoc_product_code == "ULUS10437" &&
+        rt.memory().contains(0x08B96D10u, 4u)) {
+        const std::uint32_t timer_ptr = rt.memory().load32(0x08B96D10u);
+        if (timer_ptr >= 0x08800000u && rt.memory().contains(timer_ptr, 28u)) {
+            const std::uint32_t interval = rt.memory().load32(timer_ptr + 16u);
+            if (interval == 2u || interval == 3u) {
+                rt.memory().store32(timer_ptr + 16u, 1u);
+                static bool logged_dissidia_60 = false;
+                if (!logged_dissidia_60) {
+                    logged_dissidia_60 = true;
+                    std::fprintf(stderr, "[carmenPSP] Dissidia FF true native 60 FPS unlocked (timer=0x%08X interval %u -> 1)\n",
+                                 timer_ptr, interval);
+                }
+            }
+        }
+    }
     ++d.frames;
     rt.note_frame();
     ge_present(rt, d.framebuffer, d.stride, d.pixel_format);

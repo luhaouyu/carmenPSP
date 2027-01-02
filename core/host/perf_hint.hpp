@@ -20,5 +20,6 @@ void perf_init();
 void perf_thread(bool fast);
 void perf_frame(std::int64_t frame_ns);
 float thermal_headroom();
+int thermal_temp_c();
 
 } // namespace mhf::host

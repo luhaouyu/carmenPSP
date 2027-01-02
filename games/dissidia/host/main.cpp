@@ -134,7 +134,8 @@ int main(int argc, char **argv) {
         opts.adhoc_nickname = "Warrior";
         opts.adhoc_product_code = "ULUS10437";
         opts.osk_default_text = "Warrior";
-        opts.native_60fps = true; // Dissidia Final Fantasy runs natively at 60 FPS on PSP (factor=1 direct present)
+        const char *env_60 = std::getenv("CARMEN_NATIVE_60FPS");
+        opts.native_60fps = (env_60 == nullptr || env_60[0] != '0'); // True native 60 FPS (timer+16=1, factor=1 direct present)
 
         std::error_code ec;
         fs::create_directories(opts.memstick_root, ec);

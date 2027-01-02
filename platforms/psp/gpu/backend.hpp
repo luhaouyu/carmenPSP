@@ -86,6 +86,11 @@ public:
     }
     // A drawing command starts (called even when nothing of it reaches the screen).
     virtual void draw_started(const DrawInfo &draw) { (void)draw; }
+    // Horizontal scale of the perspective projection for the given framebuffer target (Hor+ widescreen).
+    [[nodiscard]] virtual float perspective_scale_x(std::uint32_t target) const noexcept {
+        (void)target;
+        return 1.0f;
+    }
     // carmenPSP Full GPU Hardware T&L: backend accepts model-space vertices, triangle-list indices (may be empty for
     // direct TRIANGLE_LIST draws), uniform transform/skinning/lighting block, and a world-space centroid sample for
     // 60 FPS frame matching.

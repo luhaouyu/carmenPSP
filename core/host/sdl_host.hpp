@@ -52,6 +52,7 @@ struct HostOptions {
     int height = 272;
     int scale = 2;     // initial window scale
     bool hidden = false; // no visible window (tests, servers)
+    bool fullscreen = false; // start in borderless fullscreen (fixes Android cutout/system-bar shrink)
     int audio_rate = 44100;
     bool opengl = false; // window for an OpenGL 3.3 core context (the caller draws); no 2D renderer until needed
     bool vulkan = false; // window for a Vulkan surface (the caller draws, see SdlHost::vulkan_window)

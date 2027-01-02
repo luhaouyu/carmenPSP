@@ -329,7 +329,10 @@ void Ge::execute(std::uint32_t word, std::uint32_t) {
     case kViewMatrixNumber: view_i_ = data & 15u; return;
     case kViewMatrixData: if (view_i_ < 12) view_.m[view_i_++] = float24(data); ++camera_generation_; ++tl_state_gen_; return;
     case kProjMatrixNumber: proj_i_ = data & 15u; return;
-    case kProjMatrixData: if (proj_i_ < 16) proj_.m[proj_i_++] = float24(data); ++camera_generation_; ++tl_state_gen_; return;
+    case kProjMatrixData:
+        if (proj_i_ < 16) guest_proj_.m[proj_i_++] = float24(data);
+        projection_dirty_ = true;
+        return;
     case kTgenMatrixNumber: texgen_i_ = data & 15u; return;
     case kTgenMatrixData: if (texgen_i_ < 12) texgen_.m[texgen_i_++] = float24(data); ++tl_state_gen_; return;
     case kBoneMatrixNumber: bone_i_ = data & 0x7Fu; return;
@@ -683,6 +686,24 @@ Vertex Ge::to_screen(const Vertex &c) const {
 
 // ---------------------------------------------------------------- primitives
 
+void Ge::update_projection() {
+    // Keep the guest projection matrix intact across partial uploads, render-target switches, and live aspect changes.
+    // Apply Hor+ horizontal FOV expansion before culling/T&L so both HW & CPU paths preserve true vertical FOV.
+    const bool perspective = std::fabs(guest_proj_.m[11]) >= 1e-6f && !(regs_[kClearMode] & 1u);
+    const float sx = (backend_ != nullptr && perspective)
+                         ? backend_->perspective_scale_x(regs_[kFramebufPtr] & 0x1FFFF0u)
+                         : 1.0f;
+    if (!projection_dirty_ && sx == projection_scale_x_) return;
+    projection_dirty_ = false;
+    projection_scale_x_ = sx;
+    proj_ = guest_proj_;
+    if (sx != 1.0f) {
+        for (unsigned i = 0; i < 16; i += 4) proj_.m[i] *= sx;
+    }
+    ++camera_generation_;
+    ++tl_state_gen_;
+}
+
 void Ge::draw_primitive(std::uint32_t data) {
     const unsigned type = (data >> 16u) & 7u;
     const unsigned count = data & 0xFFFFu;
@@ -698,6 +719,7 @@ void Ge::draw_primitive(std::uint32_t data) {
     const unsigned morphs = ((vt >> 18u) & 7u) + 1u;
     const std::uint32_t tex_map = regs_[kTexMapMode] & 3u;
     const bool clear_mode = (regs_[kClearMode] & 1u) != 0;
+    if (!through) update_projection();
     const bool flat_shade = (regs_[kShadeMode] & 1u) == 0;
     const bool use_hw_tl = backend_ != nullptr && backend_->supports_hw_tl() && !through && !clear_mode &&
                            !flat_shade && morphs == 1u && tex_map != 2u && count >= 3u &&
@@ -1368,6 +1390,7 @@ void Ge::test_bounding_box(std::uint32_t count) {
     const unsigned weight_fmt = (vt >> 9u) & 3u;
     const unsigned weight_count = ((vt >> 14u) & 7u) + 1u;
 
+    update_projection();
     Matrix44 vp{}, mvp{};
     mul44_m43(proj_, view_, vp);
     mul44_m43(vp, world_, mvp);

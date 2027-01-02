@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <sched.h>
@@ -48,9 +49,11 @@ cpu_set_t g_fast_mask;
 cpu_set_t g_little_mask;
 bool g_masks_valid{};
 std::atomic<float> g_thermal_headroom{1.0f};
+std::atomic<int> g_thermal_c{0};
 
 std::mutex g_lock;
 std::vector<std::int32_t> g_tids;
+std::vector<std::int32_t> g_fast_tids;
 void *g_session{};
 bool g_dirty{};
 std::int64_t g_target_ns = k60FpsNs;
@@ -196,8 +199,11 @@ void detect_clusters() {
 }
 
 void thermal_monitor() {
-    // Reading sysfs on the render thread stalls it; do it here at ~3 Hz and publish an atomic cached value.
+    // Reading sysfs on the render thread stalls it; do it here at ~3 Hz and publish atomic cached values.
+    // Also re-detect big/little affinity if Android thermal-offlines or restores a perf core (SummerHeat blueprint).
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    int tick = 0;
+    int last_fast_online = g_masks_valid ? CPU_COUNT(&g_fast_mask) : 0;
     for (;;) {
         int hottest = 0;
         if (DIR *dir = opendir("/sys/class/thermal")) {
@@ -211,9 +217,31 @@ void thermal_monitor() {
             }
             closedir(dir);
         }
+        g_thermal_c.store(hottest, std::memory_order_relaxed);
         // 45 C -> full headroom, >= 75 C -> no headroom.
         const float headroom = std::clamp((75.0f - static_cast<float>(hottest)) / 30.0f, 0.0f, 1.0f);
         g_thermal_headroom.store(headroom, std::memory_order_relaxed);
+
+        // Every ~3 s, check if online perf cores changed and re-pin fast threads (game + GE).
+        if ((++tick % 9) == 0 && g_masks_valid) {
+            cpu_set_t avail;
+            CPU_ZERO(&avail);
+            if (sched_getaffinity(0, sizeof avail, &avail) == 0) {
+                cpu_set_t online_fast;
+                CPU_ZERO(&online_fast);
+                CPU_AND(&online_fast, &avail, &g_fast_mask);
+                const int now_fast = CPU_COUNT(&online_fast);
+                if (now_fast > 0 && now_fast != last_fast_online) {
+                    last_fast_online = now_fast;
+                    std::lock_guard lock(g_lock);
+                    for (std::int32_t tid : g_fast_tids) {
+                        sched_setaffinity(tid, sizeof online_fast, &online_fast);
+                    }
+                    __android_log_print(ANDROID_LOG_INFO, kTag,
+                                        "affinity re-pinned: %d perf cores online (temp=%dC)", now_fast, hottest);
+                }
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(330));
     }
 }
@@ -245,13 +273,20 @@ void perf_init() {
 
 void perf_thread(bool fast) {
     perf_init();
+    const std::int32_t tid = static_cast<std::int32_t>(syscall(SYS_gettid));
     if (g_masks_valid) {
         const cpu_set_t &mask = fast ? g_fast_mask : g_little_mask;
         sched_setaffinity(0, sizeof mask, &mask);
     }
-    if (!g_adpf.ok) return;
-    const std::int32_t tid = static_cast<std::int32_t>(syscall(SYS_gettid));
+    if (fast) {
+        // Best-effort higher scheduling priority for game & GE worker threads (matches SummerHeat EE nice=-10).
+        setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -8);
+    }
     std::lock_guard lock(g_lock);
+    if (fast && g_fast_tids.size() < 8 && std::find(g_fast_tids.begin(), g_fast_tids.end(), tid) == g_fast_tids.end()) {
+        g_fast_tids.push_back(tid);
+    }
+    if (!g_adpf.ok) return;
     if (g_tids.size() < 8 && std::find(g_tids.begin(), g_tids.end(), tid) == g_tids.end()) {
         g_tids.push_back(tid);
         g_dirty = true;
@@ -260,6 +295,10 @@ void perf_thread(bool fast) {
 
 float thermal_headroom() {
     return g_thermal_headroom.load(std::memory_order_relaxed);
+}
+
+int thermal_temp_c() {
+    return g_thermal_c.load(std::memory_order_relaxed);
 }
 
 void perf_frame(std::int64_t frame_ns) {
@@ -289,6 +328,7 @@ void perf_init() {}
 void perf_thread(bool) {}
 void perf_frame(std::int64_t) {}
 float thermal_headroom() { return 1.0f; }
+int thermal_temp_c() { return 0; }
 
 #endif
 

@@ -457,6 +457,7 @@ bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int ren
     host::HostOptions o;
     o.title = title;
     o.hidden = hidden;
+    o.fullscreen = fullscreen;
     o.scale = scale;
     o.opengl = gpu;
     impl_->gpu = gpu;
